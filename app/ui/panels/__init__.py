@@ -1,0 +1,2 @@
+"""UI tab panels."""
+

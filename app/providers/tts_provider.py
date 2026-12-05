@@ -1,0 +1,394 @@
+"""Text-to-Speech provider supporting Edge-TTS (free Vietnamese) and Gemini TTS."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+import subprocess
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from google import genai
+from google.genai import types
+
+from app.config import AppConfig, get_effective_api_key, resolve_ffprobe_path
+from app.models import CharacterProfile, StoryboardShot
+
+logger = logging.getLogger(__name__)
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@dataclass
+class TTSResult:
+    """Output of a TTS synthesis call with duration and subtitle timing cues."""
+
+    audio_path: str
+    duration_seconds: float
+    segments: list[dict[str, Any]] = field(default_factory=list)
+
+
+def resolve_voice_for_shot(
+    shot: StoryboardShot,
+    profiles: list[CharacterProfile],
+    default_voice: str = "vi-VN-NamMinhNeural",
+) -> tuple[str, str]:
+    """Match shot.speaker to a CharacterProfile voice_id and rate, or return defaults."""
+    speaker = (shot.speaker or "").strip().lower()
+    if speaker:
+        for prof in profiles:
+            if prof.name.strip().lower() == speaker:
+                vid = (prof.voice_id or "").strip() or default_voice
+                vrate = (prof.voice_rate or "").strip() or "+0%"
+                return vid, vrate
+    return (default_voice or "vi-VN-NamMinhNeural").strip(), "+0%"
+
+
+def split_text_to_timed_segments(
+    text: str,
+    duration: float,
+    max_chars: int = 42,
+) -> list[dict[str, Any]]:
+    """Split dialogue into readable subtitle chunks and distribute duration proportionally."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+
+    total_dur = max(0.5, float(duration or 0.0))
+    raw_clauses = [
+        p.strip()
+        for p in re.split(r"(?<=[.!?;,…])\s+", cleaned)
+        if p and p.strip()
+    ]
+    if not raw_clauses:
+        raw_clauses = [cleaned]
+
+    chunks: list[str] = []
+    for clause in raw_clauses:
+        if len(clause) <= max_chars:
+            chunks.append(clause)
+            continue
+        words = clause.split(" ")
+        cur = ""
+        for w in words:
+            candidate = f"{cur} {w}".strip() if cur else w
+            if len(candidate) <= max_chars:
+                cur = candidate
+            else:
+                if cur:
+                    chunks.append(cur)
+                cur = w
+        if cur:
+            chunks.append(cur)
+
+    weights = [max(1, len(re.sub(r"\s+", "", c))) for c in chunks]
+    total_weight = sum(weights)
+    segments: list[dict[str, Any]] = []
+    cursor = 0.0
+    for idx, (chunk, w) in enumerate(zip(chunks, weights)):
+        if idx == len(chunks) - 1:
+            end = total_dur
+        else:
+            end = round(cursor + total_dur * (w / total_weight), 3)
+        segments.append({"start": round(cursor, 3), "end": max(round(cursor + 0.2, 3), end), "text": chunk})
+        cursor = end
+    return segments
+
+
+def probe_audio_duration(audio_path: Path, config: AppConfig) -> float:
+    """Measure audio duration in seconds using stdlib wave or ffprobe."""
+    if not audio_path.is_file():
+        return 0.0
+
+    if audio_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(audio_path), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate()
+                if rate > 0:
+                    return round(frames / float(rate), 3)
+        except Exception:
+            pass
+
+    ffprobe = resolve_ffprobe_path(config)
+    if ffprobe:
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                val = float(res.stdout.strip())
+                if val > 0:
+                    return round(val, 3)
+        except Exception:
+            pass
+
+    return 0.0
+
+
+def write_pcm_as_wav(pcm_bytes: bytes, output_path: Path, sample_rate: int = 24000) -> Path:
+    """Write raw 16-bit mono little-endian PCM bytes into a standard WAV file."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(output_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return output_path
+
+
+def _parse_sample_rate(mime_type: str, default_rate: int = 24000) -> int:
+    match = re.search(r"rate=(\d+)", mime_type or "", re.IGNORECASE)
+    if match:
+        try:
+            rate = int(match.group(1))
+            if 8000 <= rate <= 96000:
+                return rate
+        except ValueError:
+            pass
+    return default_rate
+
+
+def _group_word_boundaries(
+    boundaries: list[tuple[float, float, str]],
+    max_chars: int = 42,
+) -> list[dict[str, Any]]:
+    """Group Edge-TTS word/sentence boundary timings into concise subtitle cues."""
+    if not boundaries:
+        return []
+    cues: list[dict[str, Any]] = []
+    cur_words: list[str] = []
+    cur_start = boundaries[0][0]
+    cur_end = boundaries[0][1]
+
+    for start_s, end_s, word in boundaries:
+        token = word.strip()
+        if not token:
+            continue
+        candidate = " ".join(cur_words + [token])
+        ends_sentence = cur_words and cur_words[-1][-1:] in ".!?;…"
+        if cur_words and (len(candidate) > max_chars or ends_sentence):
+            cues.append(
+                {
+                    "start": round(cur_start, 3),
+                    "end": round(max(cur_end, cur_start + 0.2), 3),
+                    "text": " ".join(cur_words),
+                }
+            )
+            cur_words = [token]
+            cur_start = start_s
+            cur_end = end_s
+        else:
+            if not cur_words:
+                cur_start = start_s
+            cur_words.append(token)
+            cur_end = max(cur_end, end_s)
+
+    if cur_words:
+        cues.append(
+            {
+                "start": round(cur_start, 3),
+                "end": round(max(cur_end, cur_start + 0.2), 3),
+                "text": " ".join(cur_words),
+            }
+        )
+    return cues
+
+
+class TTSProvider:
+    """Synthesizes Vietnamese voiceover audio and subtitle timestamps."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+
+    def synthesize(
+        self,
+        text: str,
+        output_dir: Path,
+        stem: str,
+        voice_id: str = "",
+        voice_rate: str = "+0%",
+        emotion: str = "",
+    ) -> TTSResult:
+        """Generate speech audio for `text` using Edge-TTS or Gemini TTS."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("Lời thoại trống, không thể tạo giọng đọc.")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        chosen_voice = (voice_id or self.config.default_voice_id or "vi-VN-NamMinhNeural").strip()
+
+        if chosen_voice.startswith("gemini-tts:"):
+            voice_name = chosen_voice.split(":", 1)[1].strip() or "Charon"
+            return self._synthesize_gemini(cleaned, output_dir, stem, voice_name, emotion)
+
+        return self._synthesize_edge(cleaned, output_dir, stem, chosen_voice, voice_rate or "+0%")
+
+    def _synthesize_edge(
+        self,
+        text: str,
+        output_dir: Path,
+        stem: str,
+        voice_id: str,
+        voice_rate: str,
+    ) -> TTSResult:
+        try:
+            import edge_tts
+        except ImportError as exc:
+            raise RuntimeError(
+                "Chưa cài đặt 'edge-tts'. Chạy: pip install edge-tts hoặc chọn giọng Gemini TTS."
+            ) from exc
+
+        out_mp3 = output_dir / f"{stem}.mp3"
+        rate_str = (voice_rate or "+0%").strip()
+        if not re.match(r"^[+-]\d+%$", rate_str):
+            rate_str = "+0%"
+
+        async def _run() -> tuple[bytes, list[tuple[float, float, str]]]:
+            communicate = edge_tts.Communicate(text=text, voice=voice_id, rate=rate_str)
+            audio_chunks = bytearray()
+            boundaries: list[tuple[float, float, str]] = []
+            async for chunk in communicate.stream():
+                ctype = chunk.get("type")
+                if ctype == "audio":
+                    data = chunk.get("data")
+                    if data:
+                        audio_chunks.extend(data)
+                elif ctype in ("WordBoundary", "SentenceBoundary"):
+                    offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
+                    dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
+                    word = str(chunk.get("text") or "").strip()
+                    if word:
+                        boundaries.append((offset_s, offset_s + max(0.08, dur_s), word))
+            return bytes(audio_chunks), boundaries
+
+        audio_bytes, boundaries = asyncio.run(_run())
+        if not audio_bytes:
+            raise RuntimeError(f"Edge-TTS không trả về dữ liệu âm thanh cho giọng '{voice_id}'.")
+
+        out_mp3.write_bytes(audio_bytes)
+        duration = probe_audio_duration(out_mp3, self.config)
+        if duration <= 0.0 and boundaries:
+            duration = round(max(b[1] for b in boundaries) + 0.15, 3)
+        if duration <= 0.0:
+            # Conservative fallback estimate (~12 chars/sec for Vietnamese speech)
+            duration = round(max(1.5, len(text) / 12.0), 2)
+
+        cues = _group_word_boundaries(boundaries)
+        if not cues:
+            cues = split_text_to_timed_segments(text, duration)
+
+        return TTSResult(
+            audio_path=str(out_mp3),
+            duration_seconds=duration,
+            segments=cues,
+        )
+
+    def _synthesize_gemini(
+        self,
+        text: str,
+        output_dir: Path,
+        stem: str,
+        voice_name: str,
+        emotion: str,
+    ) -> TTSResult:
+        api_key = get_effective_api_key(self.config)
+        if not api_key:
+            raise ValueError(
+                "Chưa có Gemini API Key. Vui lòng vào tab Cài đặt để nhập API Key hoặc dùng giọng Edge-TTS."
+            )
+
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=60000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+        tts_model = (self.config.tts_model or "gemini-2.5-flash-preview-tts").strip()
+        prompt = text
+        if emotion.strip():
+            prompt = f"Đọc câu thoại tiếng Việt sau với sắc thái {emotion.strip()}, tự nhiên, truyền cảm:\n{text}"
+
+        try:
+            response = client.models.generate_content(
+                model=tts_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=voice_name
+                            )
+                        )
+                    ),
+                ),
+            )
+        except Exception as exc:
+            err_str = str(exc)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                raise RuntimeError(
+                    f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho Gemini TTS '{tts_model}'. "
+                    "Bạn có thể chuyển sang giọng Edge-TTS (miễn phí) hoặc kiểm tra Billing."
+                ) from exc
+            raise RuntimeError(f"Lỗi Gemini TTS ({tts_model}): {exc}") from exc
+
+        audio_raw: Optional[bytes] = None
+        mime_type = ""
+        for cand in getattr(response, "candidates", None) or []:
+            content = getattr(cand, "content", None)
+            for part in getattr(content, "parts", None) or []:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    raw = inline.data
+                    audio_raw = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
+                    mime_type = str(getattr(inline, "mime_type", "") or "")
+                    break
+            if audio_raw:
+                break
+
+        if not audio_raw:
+            raise RuntimeError(f"Gemini TTS '{tts_model}' không trả về dữ liệu âm thanh.")
+
+        mime_lower = mime_type.lower()
+        if "mpeg" in mime_lower or "mp3" in mime_lower:
+            out_path = output_dir / f"{stem}.mp3"
+            out_path.write_bytes(audio_raw)
+        elif "wav" in mime_lower:
+            out_path = output_dir / f"{stem}.wav"
+            out_path.write_bytes(audio_raw)
+        else:
+            out_path = output_dir / f"{stem}.wav"
+            sample_rate = _parse_sample_rate(mime_type, default_rate=24000)
+            write_pcm_as_wav(audio_raw, out_path, sample_rate=sample_rate)
+
+        duration = probe_audio_duration(out_path, self.config)
+        if duration <= 0.0:
+            duration = round(max(1.5, len(text) / 12.0), 2)
+
+        cues = split_text_to_timed_segments(text, duration)
+        return TTSResult(
+            audio_path=str(out_path),
+            duration_seconds=duration,
+            segments=cues,
+        )

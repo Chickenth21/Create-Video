@@ -1,0 +1,32 @@
+# Python / Virtual Environment
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime data, API keys & generated media
+data/
+outputs/
+bin/
+*.log
+
+# Media exports
+*.mp4
+*.mov
+*.mkv
+*.mp3
+*.wav
+
+# Environment & IDE files
+.env
+.env.*
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

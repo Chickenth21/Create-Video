@@ -1,0 +1,407 @@
+"""Data models and JSON persistence for video tasks, characters, and drama projects."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any
+
+from app.config import CHARACTERS_FILE, DATA_DIR, HISTORY_FILE, LOCATIONS_FILE
+
+
+class VideoMode(str, Enum):
+    """Supported video generation modes."""
+
+    TEXT_TO_VIDEO = "text_to_video"
+    IMAGE_TO_VIDEO = "image_to_video"
+    START_END_FRAME = "start_end_frame"
+    CHARACTER_SYNC = "character_sync"
+    VIDEO_EDIT = "video_edit"
+
+    @property
+    def label_vi(self) -> str:
+        """Human-readable Vietnamese label."""
+        labels = {
+            VideoMode.TEXT_TO_VIDEO: "Văn bản → Video",
+            VideoMode.IMAGE_TO_VIDEO: "Ảnh → Video",
+            VideoMode.START_END_FRAME: "Khung đầu/cuối",
+            VideoMode.CHARACTER_SYNC: "Đồng bộ nhân vật",
+            VideoMode.VIDEO_EDIT: "Sửa / Nối tiếp",
+        }
+        return labels[self]
+
+
+class TaskStatus(str, Enum):
+    """Lifecycle status of a video generation task."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DOWNLOADING = "downloading"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    @property
+    def label_vi(self) -> str:
+        """Human-readable Vietnamese label."""
+        labels = {
+            TaskStatus.PENDING: "Chờ xử lý",
+            TaskStatus.RUNNING: "Đang tạo...",
+            TaskStatus.DOWNLOADING: "Đang lưu...",
+            TaskStatus.COMPLETED: "Hoàn thành",
+            TaskStatus.FAILED: "Lỗi",
+            TaskStatus.CANCELLED: "Đã hủy",
+        }
+        return labels[self]
+
+
+def now_iso() -> str:
+    """Return local ISO-8601 timestamp without microseconds."""
+    return datetime.now().replace(microsecond=0).isoformat()
+
+
+@dataclass
+class VideoTask:
+    """Represents one queued or completed video generation job."""
+
+    mode: VideoMode
+    prompt: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    negative_prompt: str = ""
+    engine: str = "interactions"
+    model: str = "gemini-omni-1.2-flash"
+    aspect_ratio: str = "16:9"
+    duration_seconds: int = 8
+    resolution: str = "720p"
+    start_image: str = ""
+    end_image: str = ""
+    reference_images: list[str] = field(default_factory=list)
+    previous_interaction_id: str = ""
+    project_id: str = ""
+    shot_id: str = ""
+    status: TaskStatus = TaskStatus.PENDING
+    progress_message: str = ""
+    output_path: str = ""
+    interaction_id: str = ""
+    error_message: str = ""
+    created_at: str = field(default_factory=now_iso)
+    completed_at: str = ""
+    elapsed_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize task to a JSON-compatible dict."""
+        data = asdict(self)
+        data["mode"] = self.mode.value
+        data["status"] = self.status.value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> VideoTask:
+        """Deserialize task from a dict."""
+        raw_mode = data.get("mode", VideoMode.TEXT_TO_VIDEO.value)
+        raw_status = data.get("status", TaskStatus.PENDING.value)
+        try:
+            mode = VideoMode(raw_mode)
+        except ValueError:
+            mode = VideoMode.TEXT_TO_VIDEO
+        try:
+            status = TaskStatus(raw_status)
+        except ValueError:
+            status = TaskStatus.PENDING
+
+        # Recover interrupted running jobs as failed/cancelled on restart
+        if status in (TaskStatus.RUNNING, TaskStatus.DOWNLOADING):
+            status = TaskStatus.FAILED
+            err = data.get("error_message") or "Bị gián đoạn do ứng dụng đóng trước khi hoàn tất."
+        else:
+            err = data.get("error_message", "")
+
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:8]),
+            mode=mode,
+            prompt=str(data.get("prompt", "")),
+            negative_prompt=str(data.get("negative_prompt", "")),
+            engine=str(data.get("engine", "interactions")),
+            model=str(data.get("model", "gemini-omni-1.2-flash")),
+            aspect_ratio=str(data.get("aspect_ratio", "16:9")),
+            duration_seconds=int(data.get("duration_seconds", 8)),
+            resolution=str(data.get("resolution", "720p")),
+            start_image=str(data.get("start_image", "")),
+            end_image=str(data.get("end_image", "")),
+            reference_images=list(data.get("reference_images") or []),
+            previous_interaction_id=str(data.get("previous_interaction_id", "")),
+            project_id=str(data.get("project_id", "")),
+            shot_id=str(data.get("shot_id", "")),
+            status=status,
+            progress_message=str(data.get("progress_message", "")),
+            output_path=str(data.get("output_path", "")),
+            interaction_id=str(data.get("interaction_id", "")),
+            error_message=str(err),
+            created_at=str(data.get("created_at") or now_iso()),
+            completed_at=str(data.get("completed_at", "")),
+            elapsed_seconds=float(data.get("elapsed_seconds", 0.0)),
+        )
+
+
+@dataclass
+class CharacterProfile:
+    """Saved character profile for Character Sync and Storyboard generation."""
+
+    name: str
+    description: str = ""
+    image_paths: list[str] = field(default_factory=list)
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    role: str = ""
+    style_preset: str = "donghua_3d"
+    voice_id: str = "vi-VN-NamMinhNeural"
+    voice_rate: str = "+0%"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize profile to a JSON-compatible dict."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CharacterProfile:
+        """Deserialize profile from a dict."""
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:8]),
+            name=str(data.get("name", "Nhân vật")),
+            description=str(data.get("description", "")),
+            image_paths=list(data.get("image_paths") or []),
+            role=str(data.get("role", "")),
+            style_preset=str(data.get("style_preset") or "donghua_3d"),
+            voice_id=str(data.get("voice_id") or "vi-VN-NamMinhNeural"),
+            voice_rate=str(data.get("voice_rate") or "+0%"),
+        )
+
+
+@dataclass
+class LocationProfile:
+    """Saved location/setting profile for consistent backgrounds across storyboard shots."""
+
+    name: str
+    description: str = ""
+    image_paths: list[str] = field(default_factory=list)
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    time_of_day: str = ""
+    style_preset: str = "donghua_3d"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize location profile to a JSON-compatible dict."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LocationProfile:
+        """Deserialize location profile from a dict."""
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:8]),
+            name=str(data.get("name", "Bối cảnh")),
+            description=str(data.get("description", "")),
+            image_paths=list(data.get("image_paths") or []),
+            time_of_day=str(data.get("time_of_day", "")),
+            style_preset=str(data.get("style_preset") or "donghua_3d"),
+        )
+
+
+@dataclass
+class StoryboardShot:
+    """Represents a single storyboard shot within a DramaProject episode."""
+
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    index: int = 1
+    camera: str = "Medium Shot"
+    characters: list[str] = field(default_factory=list)
+    location: str = ""
+    image_prompt: str = ""
+    motion_prompt: str = ""
+    dialogue: str = ""
+    speaker: str = ""
+    emotion: str = ""
+    duration_seconds: int = 4
+    transition: str = "cut"
+    hud_text: str = ""
+    keyframe_path: str = ""
+    end_keyframe_path: str = ""
+    video_path: str = ""
+    audio_path: str = ""
+    audio_duration: float = 0.0
+    subtitle_segments: list[dict[str, Any]] = field(default_factory=list)
+    video_task_id: str = ""
+    status: str = "draft"  # draft | keyframe_ready | video_queued | video_done | error
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize shot to a JSON-compatible dict."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StoryboardShot:
+        """Deserialize shot from a dict."""
+        raw_subs = data.get("subtitle_segments") or []
+        sub_segs = [dict(item) for item in raw_subs if isinstance(item, dict)]
+        try:
+            audio_dur = max(0.0, float(data.get("audio_duration", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            audio_dur = 0.0
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:8]),
+            index=int(data.get("index", 1)),
+            camera=str(data.get("camera") or "Medium Shot"),
+            characters=[str(c) for c in (data.get("characters") or []) if str(c).strip()],
+            location=str(data.get("location", "")),
+            image_prompt=str(data.get("image_prompt", "")),
+            motion_prompt=str(data.get("motion_prompt", "")),
+            dialogue=str(data.get("dialogue", "")),
+            speaker=str(data.get("speaker", "")),
+            emotion=str(data.get("emotion", "")),
+            duration_seconds=max(3, min(15, int(data.get("duration_seconds", 4)))),
+            transition=str(data.get("transition") or "cut"),
+            hud_text=str(data.get("hud_text", "")),
+            keyframe_path=str(data.get("keyframe_path", "")),
+            end_keyframe_path=str(data.get("end_keyframe_path", "")),
+            video_path=str(data.get("video_path", "")),
+            audio_path=str(data.get("audio_path", "")),
+            audio_duration=audio_dur,
+            subtitle_segments=sub_segs,
+            video_task_id=str(data.get("video_task_id", "")),
+            status=str(data.get("status") or "draft"),
+        )
+
+
+@dataclass
+class DramaProject:
+    """Represents an AI Short Drama episode project with storyboard shots."""
+
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    title: str = "Tập 1 — Chưa đặt tên"
+    premise: str = ""
+    style_preset: str = "donghua_3d"
+    aspect_ratio: str = "16:9"
+    resolution: str = "720p"
+    character_ids: list[str] = field(default_factory=list)
+    location_ids: list[str] = field(default_factory=list)
+    shots: list[StoryboardShot] = field(default_factory=list)
+    bgm_path: str = ""
+    bgm_volume: float = 0.18
+    last_timeline_path: str = ""
+    last_animatic_path: str = ""
+    last_export_path: str = ""
+    last_capcut_draft_path: str = ""
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize project to a JSON-compatible dict."""
+        data = asdict(self)
+        data["shots"] = [shot.to_dict() for shot in self.shots]
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DramaProject:
+        """Deserialize project from a dict."""
+        raw_shots = data.get("shots") or []
+        shots = [
+            StoryboardShot.from_dict(item)
+            for item in raw_shots
+            if isinstance(item, dict)
+        ]
+        for i, s in enumerate(shots, start=1):
+            if s.index <= 0:
+                s.index = i
+        try:
+            bgm_vol = max(0.0, min(1.0, float(data.get("bgm_volume", 0.18))))
+        except (TypeError, ValueError):
+            bgm_vol = 0.18
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:8]),
+            title=str(data.get("title") or "Tập 1 — Chưa đặt tên"),
+            premise=str(data.get("premise", "")),
+            style_preset=str(data.get("style_preset") or "donghua_3d"),
+            aspect_ratio=str(data.get("aspect_ratio") or "16:9"),
+            resolution=str(data.get("resolution") or "720p"),
+            character_ids=[str(cid) for cid in (data.get("character_ids") or [])],
+            location_ids=[str(lid) for lid in (data.get("location_ids") or [])],
+            shots=shots,
+            bgm_path=str(data.get("bgm_path", "")),
+            bgm_volume=bgm_vol,
+            last_timeline_path=str(data.get("last_timeline_path", "")),
+            last_animatic_path=str(data.get("last_animatic_path", "")),
+            last_export_path=str(data.get("last_export_path", "")),
+            last_capcut_draft_path=str(data.get("last_capcut_draft_path", "")),
+            created_at=str(data.get("created_at") or now_iso()),
+            updated_at=str(data.get("updated_at") or now_iso()),
+        )
+
+
+def load_history() -> list[VideoTask]:
+    """Load task history from data/history.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            return []
+        return [VideoTask.from_dict(item) for item in items if isinstance(item, dict)]
+    except Exception:
+        return []
+
+
+def save_history(tasks: list[VideoTask]) -> None:
+    """Persist task history to data/history.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = [task.to_dict() for task in tasks]
+    HISTORY_FILE.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_characters() -> list[CharacterProfile]:
+    """Load saved character profiles from data/characters.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not CHARACTERS_FILE.exists():
+        return []
+    try:
+        items = json.loads(CHARACTERS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            return []
+        return [CharacterProfile.from_dict(item) for item in items if isinstance(item, dict)]
+    except Exception:
+        return []
+
+
+def save_characters(profiles: list[CharacterProfile]) -> None:
+    """Persist character profiles to data/characters.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = [profile.to_dict() for profile in profiles]
+    CHARACTERS_FILE.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def load_locations() -> list[LocationProfile]:
+    """Load saved location profiles from data/locations.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not LOCATIONS_FILE.exists():
+        return []
+    try:
+        items = json.loads(LOCATIONS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            return []
+        return [LocationProfile.from_dict(item) for item in items if isinstance(item, dict)]
+    except Exception:
+        return []
+
+
+def save_locations(profiles: list[LocationProfile]) -> None:
+    """Persist location profiles to data/locations.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = [profile.to_dict() for profile in profiles]
+    LOCATIONS_FILE.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )

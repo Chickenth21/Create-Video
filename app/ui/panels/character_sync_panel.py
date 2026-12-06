@@ -249,6 +249,13 @@ class CharacterSyncPanel(QWidget):
         self.gen_sheet_btn.setCursor(Qt.PointingHandCursor)
         self.gen_sheet_btn.clicked.connect(self._generate_4_views)
 
+        self.stop_sheet_btn = QPushButton("⏹ Dừng")
+        self.stop_sheet_btn.setProperty("compact", True)
+        self.stop_sheet_btn.setProperty("variant", "danger")
+        self.stop_sheet_btn.setEnabled(False)
+        self.stop_sheet_btn.setCursor(Qt.PointingHandCursor)
+        self.stop_sheet_btn.clicked.connect(self.stop_workers)
+
         self.add_ref_btn = QPushButton("➕ Thêm")
         self.add_ref_btn.setProperty("compact", True)
         self.add_ref_btn.setCursor(Qt.PointingHandCursor)
@@ -264,6 +271,7 @@ class CharacterSyncPanel(QWidget):
         self.zoom_ref_btn.clicked.connect(self._zoom_selected_or_first_ref)
 
         ref_header.addWidget(self.gen_sheet_btn)
+        ref_header.addWidget(self.stop_sheet_btn)
         ref_header.addWidget(self.zoom_ref_btn)
         ref_header.addWidget(self.add_ref_btn)
         ref_header.addWidget(self.rm_ref_btn)
@@ -273,7 +281,6 @@ class CharacterSyncPanel(QWidget):
         self.ref_list.setIconSize(QSize(84, 84))
         self.ref_list.setSpacing(4)
         self.ref_list.setMinimumHeight(115)
-        self.ref_list.itemClicked.connect(self._preview_ref_item)
         self.ref_list.itemDoubleClicked.connect(self._preview_ref_item)
         layout.addWidget(self.ref_list, 1)
 
@@ -339,7 +346,6 @@ class CharacterSyncPanel(QWidget):
         if self._current_profile_id:
             for idx, prof in enumerate(self.profiles):
                 if prof.id == self._current_profile_id:
-                    self.profile_list.setCurrentRow(idx)
                     self._on_profile_selected(idx)
                     break
 
@@ -348,14 +354,27 @@ class CharacterSyncPanel(QWidget):
         if self._sheet_worker is not None and self._sheet_worker.isRunning():
             self._sheet_worker.cancel_event.set()
             self._sheet_worker.wait(2000)
+        self.stop_sheet_btn.setEnabled(False)
+
+    def _set_profile_nav_enabled(self, enabled: bool) -> None:
+        self.profile_list.setEnabled(enabled)
+        self.new_profile_btn.setEnabled(enabled)
+        self.del_profile_btn.setEnabled(enabled)
 
     def _refresh_profile_list(self) -> None:
         self.profile_list.blockSignals(True)
         self.profile_list.clear()
-        for prof in self.profiles:
+        sel_idx = -1
+        for idx, prof in enumerate(self.profiles):
             item = QListWidgetItem(f"{prof.name} ({len(prof.image_paths)} ảnh)")
             item.setData(Qt.UserRole, prof.id)
             self.profile_list.addItem(item)
+            if self._current_profile_id and prof.id == self._current_profile_id:
+                sel_idx = idx
+        if sel_idx >= 0:
+            self.profile_list.setCurrentRow(sel_idx)
+        elif self.profiles and self._current_profile_id is None:
+            self.profile_list.setCurrentRow(0)
         self.profile_list.blockSignals(False)
 
         while self.active_chars_layout.count():
@@ -381,7 +400,6 @@ class CharacterSyncPanel(QWidget):
         self.active_chars_container.updateGeometry()
 
         if self.profiles and self._current_profile_id is None:
-            self.profile_list.setCurrentRow(0)
             self._on_profile_selected(0)
 
     def _on_profile_selected(self, row: int) -> None:
@@ -432,7 +450,7 @@ class CharacterSyncPanel(QWidget):
     def _add_ref_item(self, path: str) -> None:
         item = QListWidgetItem(Path(path).name)
         item.setData(Qt.UserRole, path)
-        item.setToolTip(f"{path}\n(Bấm vào ảnh để xem lớn & phóng to)")
+        item.setToolTip(f"{path}\n(Nhấp đúp vào ảnh để xem lớn & phóng to)")
         pix = QPixmap(path)
         if not pix.isNull():
             item.setIcon(QIcon(pix.scaled(84, 84, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
@@ -486,10 +504,20 @@ class CharacterSyncPanel(QWidget):
         for item in self.ref_list.selectedItems():
             self.ref_list.takeItem(self.ref_list.row(item))
 
-    def _save_profile_silent(self) -> Optional[CharacterProfile]:
+    def _save_profile_silent(self, warn_duplicate: bool = False) -> Optional[CharacterProfile]:
         name = self.name_edit.text().strip()
         if not name:
             return None
+        norm_name = name.casefold()
+        for existing in self.profiles:
+            if existing.id != self._current_profile_id and existing.name.strip().casefold() == norm_name:
+                if warn_duplicate:
+                    QMessageBox.warning(
+                        self,
+                        "Trùng tên nhân vật",
+                        f"Đã có hồ sơ nhân vật mang tên '{existing.name}'. Vui lòng chọn tên khác.",
+                    )
+                return None
         desc = self.desc_edit.toPlainText().strip()
         style_id = str(self.style_combo.currentData() or "donghua_3d")
         voice_id = str(self.voice_combo.currentData() or "vi-VN-NamMinhNeural")
@@ -530,7 +558,7 @@ class CharacterSyncPanel(QWidget):
         if not self.name_edit.text().strip():
             QMessageBox.warning(self, "Thiếu tên", "Vui lòng nhập tên nhân vật.")
             return
-        prof = self._save_profile_silent()
+        prof = self._save_profile_silent(warn_duplicate=True)
         if prof is not None:
             QMessageBox.information(self, "Đã lưu", f"Đã lưu hồ sơ nhân vật '{prof.name}'.")
 
@@ -553,8 +581,10 @@ class CharacterSyncPanel(QWidget):
             )
             return
 
-        prof = self._save_profile_silent()
-        pid = prof.id if prof else uuid.uuid4().hex[:8]
+        prof = self._save_profile_silent(warn_duplicate=True)
+        if prof is None:
+            return
+        pid = prof.id
         style_id = str(self.style_combo.currentData() or "donghua_3d")
         base_image = (
             str(self.ref_list.item(0).data(Qt.UserRole))
@@ -565,6 +595,8 @@ class CharacterSyncPanel(QWidget):
 
         self.gen_sheet_btn.setEnabled(False)
         self.gen_sheet_btn.setText("⏳ Đang tạo 4 góc...")
+        self.stop_sheet_btn.setEnabled(True)
+        self._set_profile_nav_enabled(False)
 
         self._sheet_worker = _CharacterSheetWorker(
             config=self.config,
@@ -586,30 +618,38 @@ class CharacterSyncPanel(QWidget):
     def _on_sheet_ok(self, profile_id: str, paths: list[str]) -> None:
         self.gen_sheet_btn.setEnabled(True)
         self.gen_sheet_btn.setText("✨ Tạo 4 góc (AI)")
+        self.stop_sheet_btn.setEnabled(False)
+        self._set_profile_nav_enabled(True)
 
-        existing = {
-            str(self.ref_list.item(i).data(Qt.UserRole))
-            for i in range(self.ref_list.count())
-        }
-        # Replace generated 4 views or append up to 6
+        target_prof = next((p for p in self.profiles if p.id == profile_id), None)
+        if target_prof is None:
+            return
+
+        existing_paths = list(target_prof.image_paths)
         for p in paths:
-            if p not in existing and Path(p).is_file():
-                if self.ref_list.count() >= 6:
+            if p not in existing_paths and Path(p).is_file():
+                if len(existing_paths) >= 6:
                     break
+                existing_paths.append(p)
+        target_prof.image_paths = existing_paths
+        save_characters(self.profiles)
+        self._refresh_profile_list()
+        if self._current_profile_id == profile_id:
+            self.ref_list.clear()
+            for p in target_prof.image_paths:
                 self._add_ref_item(p)
-                existing.add(p)
-
-        self._current_profile_id = profile_id
-        self._save_profile_silent()
+        self.characters_updated.emit()
         QMessageBox.information(
             self,
             "Hoàn tất Character Sheet",
-            f"Đã tạo xong {len(paths)} góc tham chiếu đồng bộ cho nhân vật và tự động lưu hồ sơ!",
+            f"Đã tạo xong {len(paths)} góc tham chiếu đồng bộ cho '{target_prof.name}' và tự động lưu hồ sơ!",
         )
 
     def _on_sheet_err(self, err: str) -> None:
         self.gen_sheet_btn.setEnabled(True)
         self.gen_sheet_btn.setText("✨ Tạo 4 góc (AI)")
+        self.stop_sheet_btn.setEnabled(False)
+        self._set_profile_nav_enabled(True)
         QMessageBox.warning(self, "Lỗi tạo 4 góc nhân vật", err)
 
     def _import_scenes(self) -> None:

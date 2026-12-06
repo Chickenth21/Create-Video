@@ -46,10 +46,13 @@ def _detect_mime_type(image_path: str) -> str:
 
 def _read_image_bytes(image_path: str) -> tuple[bytes, str]:
     """Read image bytes and detect MIME type."""
-    path = Path(image_path)
+    cleaned = (image_path or "").strip()
+    if not cleaned:
+        raise FileNotFoundError("Đường dẫn ảnh đầu vào đang trống.")
+    path = Path(cleaned)
     if not path.is_file():
         raise FileNotFoundError(f"Không tìm thấy ảnh đầu vào: {image_path}")
-    return path.read_bytes(), _detect_mime_type(image_path)
+    return path.read_bytes(), _detect_mime_type(cleaned)
 
 
 def _extract_file_name(uri: str) -> str:
@@ -159,14 +162,14 @@ class GeminiVideoService:
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    raise RuntimeError(
-                        f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{model_name}'. "
-                        "Vui lòng kiểm tra Billing tại https://aistudio.google.com/apikey."
-                    ) from exc
                 logger.warning("enhance_prompt failed on %s: %s", model_name, err_str[:180])
 
         if last_exc is not None:
+            if "429" in str(last_exc) or "RESOURCE_EXHAUSTED" in str(last_exc):
+                raise RuntimeError(
+                    f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{candidates[-1]}'. "
+                    "Vui lòng kiểm tra Billing tại https://aistudio.google.com/apikey."
+                ) from last_exc
             raise RuntimeError(f"Không thể tối ưu prompt: {last_exc}") from last_exc
         raise RuntimeError("Gemini không trả về nội dung prompt tối ưu.")
 
@@ -316,6 +319,8 @@ class GeminiVideoService:
         interaction = client.interactions.create(api_version="v1beta", **create_kwargs)
         interaction_id = getattr(interaction, "id", "") or ""
         start_ts = time.monotonic()
+        max_wait_sec = 900.0
+        poll_errs = 0
 
         while getattr(interaction, "status", None) in (
             "in_progress",
@@ -330,22 +335,28 @@ class GeminiVideoService:
                         pass
                 raise TaskCancelledError("Đã hủy bởi người dùng.")
 
-            elapsed = int(time.monotonic() - start_ts)
+            elapsed_sec = time.monotonic() - start_ts
+            if elapsed_sec > max_wait_sec:
+                raise RuntimeError("Quá thời gian chờ render video trên Gemini (900s).")
             status_str = getattr(interaction, "status", "in_progress")
-            on_progress(f"Đang render ({status_str}) — {elapsed}s...")
+            on_progress(f"Đang render ({status_str}) — {int(elapsed_sec)}s...")
 
-            sleep_until = time.monotonic() + max(3, self.config.poll_interval)
-            while time.monotonic() < sleep_until:
-                if cancel_event.is_set():
-                    if interaction_id:
-                        try:
-                            client.interactions.cancel(interaction_id, api_version="v1beta")
-                        except Exception:
-                            pass
-                    raise TaskCancelledError("Đã hủy bởi người dùng.")
-                time.sleep(0.5)
+            if cancel_event.wait(max(3, self.config.poll_interval)):
+                if interaction_id:
+                    try:
+                        client.interactions.cancel(interaction_id, api_version="v1beta")
+                    except Exception:
+                        pass
+                raise TaskCancelledError("Đã hủy bởi người dùng.")
 
-            interaction = client.interactions.get(interaction_id, api_version="v1beta")
+            try:
+                interaction = client.interactions.get(interaction_id, api_version="v1beta")
+                poll_errs = 0
+            except Exception as exc:
+                poll_errs += 1
+                logger.warning("Transient interactions.get error (%d/3): %s", poll_errs, exc)
+                if poll_errs >= 3:
+                    raise
 
         final_status = getattr(interaction, "status", None)
         if final_status in ("failed", "cancelled", "budget_exceeded", "incomplete"):
@@ -378,6 +389,9 @@ class GeminiVideoService:
         else:
             raise RuntimeError("output_video không chứa data hay uri để tải.")
 
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("Tải video hoàn tất nhưng tệp đầu ra trống hoặc bị hỏng.")
+
         return str(output_path), interaction_id
 
     def _download_from_uri(
@@ -390,28 +404,34 @@ class GeminiVideoService:
     ) -> None:
         """Poll Gemini File state if needed and download video bytes to output_path."""
         file_name = _extract_file_name(video_uri)
-        try:
-            for _ in range(30):
-                if cancel_event.is_set():
-                    raise TaskCancelledError("Đã hủy khi đang tải video.")
+        last_state = ""
+        for _ in range(30):
+            if cancel_event.is_set():
+                raise TaskCancelledError("Đã hủy khi đang tải video.")
+            try:
                 f_info = client.files.get(name=file_name)
-                state = getattr(getattr(f_info, "state", None), "name", None) or str(
+                last_state = getattr(getattr(f_info, "state", None), "name", None) or str(
                     getattr(f_info, "state", "")
                 )
-                if state in ("ACTIVE", ""):
-                    break
-                if state == "FAILED":
-                    raise RuntimeError("Tệp video trên server Gemini bị lỗi (FAILED).")
-                on_progress("Đang đợi tệp video sẵn sàng để tải...")
-                time.sleep(3)
-        except TaskCancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("files.get skipped or failed (%s), trying direct download", exc)
+            except Exception as exc:
+                logger.debug("files.get skipped or failed (%s), trying direct download", exc)
+                break
+            if last_state in ("ACTIVE", ""):
+                break
+            if last_state == "FAILED":
+                raise RuntimeError("Tệp video trên server Gemini bị lỗi (FAILED).")
+            on_progress("Đang đợi tệp video sẵn sàng để tải...")
+            if cancel_event.wait(3.0):
+                raise TaskCancelledError("Đã hủy khi đang tải video.")
+        else:
+            if last_state == "PROCESSING":
+                raise RuntimeError("Tệp video trên server Gemini vẫn đang PROCESSING quá lâu.")
 
         downloaded = client.files.download(file=video_uri, destination=str(output_path))
         if downloaded is not None and not output_path.exists():
             output_path.write_bytes(downloaded)
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("Không thể tải tệp video hợp lệ từ Gemini.")
 
     def _generate_via_veo(
         self,
@@ -469,20 +489,27 @@ class GeminiVideoService:
         call_kwargs["config"] = types.GenerateVideosConfig(**config_kwargs)
         operation = client.models.generate_videos(**call_kwargs)
         start_ts = time.monotonic()
+        poll_errs = 0
 
         while not operation.done:
             if cancel_event.is_set():
                 raise TaskCancelledError("Đã hủy bởi người dùng.")
-            elapsed = int(time.monotonic() - start_ts)
-            on_progress(f"Veo đang xử lý — {elapsed}s...")
+            elapsed_sec = time.monotonic() - start_ts
+            if elapsed_sec > 900.0:
+                raise RuntimeError("Veo xử lý quá thời gian chờ (900s).")
+            on_progress(f"Veo đang xử lý — {int(elapsed_sec)}s...")
 
-            sleep_until = time.monotonic() + max(3, self.config.poll_interval)
-            while time.monotonic() < sleep_until:
-                if cancel_event.is_set():
-                    raise TaskCancelledError("Đã hủy bởi người dùng.")
-                time.sleep(0.5)
+            if cancel_event.wait(max(3, self.config.poll_interval)):
+                raise TaskCancelledError("Đã hủy bởi người dùng.")
 
-            operation = client.operations.get(operation)
+            try:
+                operation = client.operations.get(operation)
+                poll_errs = 0
+            except Exception as exc:
+                poll_errs += 1
+                logger.warning("Transient Veo poll error (%d/3): %s", poll_errs, exc)
+                if poll_errs >= 3:
+                    raise
 
         if getattr(operation, "error", None):
             raise RuntimeError(f"Veo báo lỗi: {operation.error}")
@@ -506,6 +533,9 @@ class GeminiVideoService:
             )
             if downloaded is not None and not output_path.exists():
                 output_path.write_bytes(downloaded)
+
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("Veo hoàn tất nhưng tệp video tải về trống.")
 
         return str(output_path), ""
 

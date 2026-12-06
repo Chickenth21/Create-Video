@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap, QResizeEvent
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImageReader, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -105,7 +105,16 @@ class ImageDropBox(QFrame):
             return
 
         self._image_path = cleaned
-        pixmap = QPixmap(cleaned)
+        pixmap = QPixmap()
+        reader = QImageReader(cleaned)
+        reader.setAutoTransform(True)
+        src_size = reader.size()
+        if src_size.isValid() and (src_size.width() > 640 or src_size.height() > 640):
+            scaled_sz = src_size.scaled(QSize(640, 640), Qt.KeepAspectRatio)
+            reader.setScaledSize(scaled_sz)
+        img = reader.read()
+        if not img.isNull():
+            pixmap = QPixmap.fromImage(img)
         if not pixmap.isNull():
             self._source_pixmap = pixmap
             self._update_preview_pixmap()
@@ -124,6 +133,7 @@ class ImageDropBox(QFrame):
 
     def clear(self) -> None:
         """Reset drop box to empty state."""
+        had_image = bool(self._image_path)
         self._image_path = ""
         self._source_pixmap = None
         self.preview_label.setPixmap(QPixmap())
@@ -134,7 +144,8 @@ class ImageDropBox(QFrame):
         self.setProperty("hasImage", "false")
         self.style().unpolish(self)
         self.style().polish(self)
-        self.image_changed.emit("")
+        if had_image:
+            self.image_changed.emit("")
 
     def _browse_file(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -153,16 +164,19 @@ class ImageDropBox(QFrame):
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in IMAGE_EXTENSIONS:
-                    event.acceptProposedAction()
-                    return
+                if url.isLocalFile():
+                    p = Path(url.toLocalFile())
+                    if p.suffix.lower() in IMAGE_EXTENSIONS and p.is_file():
+                        event.acceptProposedAction()
+                        return
         event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
         for url in event.mimeData().urls():
             if url.isLocalFile():
                 local = url.toLocalFile()
-                if Path(local).suffix.lower() in IMAGE_EXTENSIONS:
+                p = Path(local)
+                if p.suffix.lower() in IMAGE_EXTENSIONS and p.is_file():
                     self.set_image(local)
                     event.acceptProposedAction()
                     return

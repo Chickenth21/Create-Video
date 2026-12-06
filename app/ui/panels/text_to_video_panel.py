@@ -114,6 +114,17 @@ class TextToVideoPanel(QWidget):
         self.config = config
         self.options_bar.apply_defaults(config)
 
+    def stop_workers(self) -> None:
+        """Cancel and wait for prompt-enhancement thread before closing."""
+        if self._enhance_thread is not None:
+            try:
+                if self._enhance_thread.isRunning():
+                    self._enhance_thread.request_cancel()
+                    self._enhance_thread.wait(1500)
+            except RuntimeError:
+                pass
+            self._enhance_thread = None
+
     def _get_prompts(self) -> list[str]:
         raw = self.prompt_edit.toPlainText().strip()
         if not raw:
@@ -192,6 +203,7 @@ class TextToVideoPanel(QWidget):
         self._enhance_thread.start()
 
     def _on_enhance_ok(self, enhanced_list: list[str]) -> None:
+        self._enhance_thread = None
         self.enhance_btn.setEnabled(True)
         self.enhance_btn.setText("✨ Tối ưu Prompt (Gemini)")
         if self.single_mode_cb.isChecked() and enhanced_list:
@@ -200,6 +212,7 @@ class TextToVideoPanel(QWidget):
             self.prompt_edit.setPlainText("\n".join(enhanced_list))
 
     def _on_enhance_err(self, error_msg: str) -> None:
+        self._enhance_thread = None
         self.enhance_btn.setEnabled(True)
         self.enhance_btn.setText("✨ Tối ưu Prompt (Gemini)")
         QMessageBox.warning(self, "Lỗi tối ưu Prompt", error_msg)

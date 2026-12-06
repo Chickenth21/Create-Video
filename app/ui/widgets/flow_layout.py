@@ -25,9 +25,12 @@ class FlowLayout(QLayout):
         self.setContentsMargins(margin, margin, margin, margin)
 
     def __del__(self) -> None:
-        item = self.takeAt(0)
-        while item is not None:
+        try:
             item = self.takeAt(0)
+            while item is not None:
+                item = self.takeAt(0)
+        except RuntimeError:
+            pass
 
     def addItem(self, item: QLayoutItem) -> None:
         self._items.append(item)
@@ -35,12 +38,12 @@ class FlowLayout(QLayout):
     def horizontalSpacing(self) -> int:
         if self._h_space >= 0:
             return self._h_space
-        return self._smart_spacing(QSizePolicy.PushButton)
+        return self._smart_spacing(QSizePolicy.PushButton, Qt.Horizontal)
 
     def verticalSpacing(self) -> int:
         if self._v_space >= 0:
             return self._v_space
-        return self._smart_spacing(QSizePolicy.PushButton)
+        return self._smart_spacing(QSizePolicy.PushButton, Qt.Vertical)
 
     def count(self) -> int:
         return len(self._items)
@@ -99,28 +102,32 @@ class FlowLayout(QLayout):
             space_x = self.horizontalSpacing()
             space_y = self.verticalSpacing()
             hint = item.sizeHint()
-            next_x = x + hint.width() + space_x
+            item_w = min(hint.width(), max(1, effective.width())) if effective.width() > 0 else hint.width()
+            item_size = QSize(item_w, hint.height())
+            next_x = x + item_size.width() + space_x
 
             if next_x - space_x > effective.right() + 1 and line_height > 0:
                 x = effective.x()
                 y = y + line_height + space_y
-                next_x = x + hint.width() + space_x
+                next_x = x + item_size.width() + space_x
                 line_height = 0
 
             if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), hint))
+                item.setGeometry(QRect(QPoint(x, y), item_size))
 
             x = next_x
-            line_height = max(line_height, hint.height())
+            line_height = max(line_height, item_size.height())
 
         return y + line_height - rect.y() + margins.bottom()
 
-    def _smart_spacing(self, control_type: QSizePolicy.ControlType) -> int:
+    def _smart_spacing(
+        self,
+        control_type: QSizePolicy.ControlType,
+        orientation: Qt.Orientation,
+    ) -> int:
         parent = self.parent()
         if parent is None:
             return -1
         if parent.isWidgetType():
-            return parent.style().layoutSpacing(
-                control_type, control_type, Qt.Horizontal
-            )
+            return parent.style().layoutSpacing(control_type, control_type, orientation)
         return parent.spacing()

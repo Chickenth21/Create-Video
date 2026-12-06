@@ -7,7 +7,9 @@ import importlib.util
 import json
 import logging
 import mimetypes
+import os
 import re
+import uuid
 import shlex
 import shutil
 import subprocess
@@ -56,7 +58,7 @@ MUSIC_GENRE_PRESETS: dict[str, GenrePreset] = {
         name_vi="Lo-Fi Chill / Study Beats",
         tags_en="lofi, chillhop, warm rhodes piano, dusty vinyl crackle, soft boom bap drums, relaxed",
         arrangement_prompt="warm lo-fi hip-hop arrangement, mellow Rhodes electric piano chords, dusty vinyl texture, soft muted snare and deep warm sub bass",
-        dsp_filter="asetrate=44100*0.92,aresample=48000,lowpass=f=4200,aecho=0.8:0.85:45:0.22",
+        dsp_filter="aresample=44100,asetrate=44100*0.92,aresample=48000,lowpass=f=4200,aecho=0.8:0.85:45:0.22",
     ),
     "edm_vinahouse": GenrePreset(
         id="edm_vinahouse",
@@ -98,7 +100,7 @@ MUSIC_GENRE_PRESETS: dict[str, GenrePreset] = {
         name_vi="Drift Phonk / Trap Nặng Bass",
         tags_en="drift phonk, cowbell melody, distorted 808 bass, trap hi-hats, dark aggressive",
         arrangement_prompt="dark aggressive drift phonk arrangement, signature 808 cowbell melody, heavy saturated 808 sub bass, crisp trap hi-hat rolls",
-        dsp_filter="asetrate=44100*0.90,aresample=48000,equalizer=f=55:width_type=o:width=1.2:g=6.5,acompressor=threshold=-15dB:ratio=4.5",
+        dsp_filter="aresample=44100,asetrate=44100*0.90,aresample=48000,equalizer=f=55:width_type=o:width=1.2:g=6.5,acompressor=threshold=-15dB:ratio=4.5",
     ),
     "synthwave": GenrePreset(
         id="synthwave",
@@ -126,14 +128,14 @@ MUSIC_GENRE_PRESETS: dict[str, GenrePreset] = {
         name_vi="Nightcore (Nhanh + Cao độ Anime)",
         tags_en="nightcore, fast tempo, pitched up, energetic eurodance synth",
         arrangement_prompt="high-speed anime nightcore eurodance arrangement, bright uplifting synth leads, fast energetic beat",
-        dsp_filter="asetrate=44100*1.16,aresample=48000,equalizer=f=6000:width_type=o:width=1.5:g=2",
+        dsp_filter="aresample=44100,asetrate=44100*1.16,aresample=48000,equalizer=f=6000:width_type=o:width=1.5:g=2",
     ),
     "slowed_reverb": GenrePreset(
         id="slowed_reverb",
         name_vi="Slowed + Reverb (Chậm & Vang sâu)",
         tags_en="slowed and reverb, dreamy atmospheric, deep ambient tail, moody",
         arrangement_prompt="dreamy slowed and atmospheric arrangement, spacious deep hall reverb, warm mellow low end",
-        dsp_filter="asetrate=44100*0.84,aresample=48000,aecho=0.8:0.92:95:0.42",
+        dsp_filter="aresample=44100,asetrate=44100*0.84,aresample=48000,aecho=0.8:0.92:95:0.42",
     ),
 }
 
@@ -365,94 +367,126 @@ class MusicRemixService:
         if cancel_event and cancel_event.is_set():
             return False, "Đã hủy.", ""
 
+        stems_dir: Optional[Path] = None
         vocals_wav: Optional[Path] = None
-        if keep_original_vocal:
-            if not audio_path or not Path(audio_path).is_file():
-                return False, "Cần chọn file nhạc gốc để tách giọng hát (Keep Vocal).", ""
-            report("Đang tách giọng hát gốc bằng Demucs...", 15)
-            stems_dir = output_path.parent / f"_stems_{int(time.time())}"
-            vocals_wav, _inst = self.separate_stems_demucs(audio_path, stems_dir, cancel_event)
-
-        if cancel_event and cancel_event.is_set():
-            return False, "Đã hủy.", ""
-
-        client = self._create_gemini_client(timeout_ms=120000)
-        chosen_model = (model_name or self.config.music_model or "lyria-3-clip-preview").strip()
-        prompt = build_lyria_prompt(
-            genre_id=genre_id,
-            custom_style=custom_style,
-            lyrics=lyrics,
-            analysis=analysis,
-            instrumental_only=keep_original_vocal,
-        )
-
-        report(f"Đang gọi Google Lyria ({chosen_model})...", 45)
+        beat_path: Optional[Path] = None
         try:
-            interaction = client.interactions.create(
-                api_version="v1beta",
-                model=chosen_model,
-                input=prompt,
-            )
-        except Exception as exc:
-            err_str = str(exc)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                return (
-                    False,
-                    f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{chosen_model}'.",
-                    "",
-                )
-            return False, f"Lỗi gọi Google Lyria ({chosen_model}): {exc}", ""
+            if keep_original_vocal:
+                if not audio_path or not Path(audio_path).is_file():
+                    return False, "Cần chọn file nhạc gốc để tách giọng hát (Keep Vocal).", ""
+                report("Đang tách giọng hát gốc bằng Demucs...", 15)
+                stems_dir = output_path.parent / f"_stems_{uuid.uuid4().hex[:8]}"
+                vocals_wav, _inst = self.separate_stems_demucs(audio_path, stems_dir, cancel_event)
 
-        iid = getattr(interaction, "id", "") or ""
-        while getattr(interaction, "status", None) in ("in_progress", "queued", "requires_continuation"):
             if cancel_event and cancel_event.is_set():
+                return False, "Đã hủy.", ""
+
+            client = self._create_gemini_client(timeout_ms=120000)
+            chosen_model = (model_name or self.config.music_model or "lyria-3-clip-preview").strip()
+            prompt = build_lyria_prompt(
+                genre_id=genre_id,
+                custom_style=custom_style,
+                lyrics=lyrics,
+                analysis=analysis,
+                instrumental_only=keep_original_vocal,
+            )
+
+            candidates = [chosen_model] + [m for m in DEFAULT_LYRIA_MODELS if m != chosen_model]
+            interaction = None
+            active_model = chosen_model
+            last_err: Optional[Exception] = None
+            for cand_model in candidates:
+                report(f"Đang gọi Google Lyria ({cand_model})...", 45)
+                try:
+                    interaction = client.interactions.create(
+                        api_version="v1beta",
+                        model=cand_model,
+                        input=prompt,
+                    )
+                    active_model = cand_model
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    err_str = str(exc)
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        return (
+                            False,
+                            f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{cand_model}'.",
+                            "",
+                        )
+                    if "API_KEY" in err_str.upper() or "PERMISSION_DENIED" in err_str.upper() or "403" in err_str:
+                        return False, f"Lỗi xác thực Google Lyria ({cand_model}): {exc}", ""
+                    logger.warning("Google Lyria call failed on %s: %s", cand_model, err_str[:180])
+
+            if interaction is None:
+                return False, f"Lỗi gọi Google Lyria ({chosen_model}): {last_err}", ""
+
+            iid = getattr(interaction, "id", "") or ""
+            for _ in range(120):
+                if getattr(interaction, "status", None) not in ("in_progress", "queued", "requires_continuation"):
+                    break
+                if cancel_event and cancel_event.is_set():
+                    if iid:
+                        try:
+                            client.interactions.cancel(iid, api_version="v1beta")
+                        except Exception:
+                            pass
+                    return False, "Đã hủy.", ""
+                if cancel_event:
+                    cancel_event.wait(3.0)
+                else:
+                    time.sleep(3)
+                interaction = client.interactions.get(iid, api_version="v1beta")
+            else:
                 if iid:
                     try:
                         client.interactions.cancel(iid, api_version="v1beta")
                     except Exception:
                         pass
-                return False, "Đã hủy.", ""
-            time.sleep(3)
-            interaction = client.interactions.get(iid, api_version="v1beta")
+                return False, f"Google Lyria ({active_model}) vượt thời gian chờ (6 phút).", ""
 
-        status = getattr(interaction, "status", None)
-        if status in ("failed", "cancelled", "budget_exceeded", "incomplete"):
-            errs = getattr(interaction, "errors", None)
-            return False, f"Google Lyria báo lỗi ({status}): {errs}", ""
+            status = getattr(interaction, "status", None)
+            if status in ("failed", "cancelled", "budget_exceeded", "incomplete"):
+                errs = getattr(interaction, "errors", None)
+                return False, f"Google Lyria báo lỗi ({status}): {errs}", ""
 
-        audio_bytes, ext = self._extract_interaction_audio(client, interaction)
-        if not audio_bytes:
-            return (
-                False,
-                f"Google Lyria ({chosen_model}) hoàn tất nhưng không trả về dữ liệu âm thanh.",
-                "",
-            )
+            audio_bytes, ext = self._extract_interaction_audio(client, interaction)
+            if not audio_bytes:
+                return (
+                    False,
+                    f"Google Lyria ({active_model}) hoàn tất nhưng không trả về dữ liệu âm thanh.",
+                    "",
+                )
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        if keep_original_vocal and vocals_wav is not None:
-            beat_path = output_path.with_name(f"_lyria_beat_{int(time.time())}{ext}")
-            beat_path.write_bytes(audio_bytes)
-            report("Đang trộn giọng gốc với beat Lyria mới bằng FFmpeg...", 82)
-            ok, msg = self.mix_vocal_and_beat(
-                vocal_path=str(vocals_wav),
-                beat_path=str(beat_path),
-                output_path=str(output_path),
-                vocal_vol=vocal_vol,
-                beat_vol=beat_vol,
-            )
-            try:
-                beat_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if not ok:
-                return False, msg, ""
-            report("Hoàn tất remix Hybrid (Vocal gốc + Beat Lyria)!", 100)
-            return True, f"Đã tạo bản remix Hybrid -> {output_path}", str(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            if keep_original_vocal and vocals_wav is not None:
+                beat_path = output_path.with_name(f"_lyria_beat_{uuid.uuid4().hex[:8]}{ext}")
+                beat_path.write_bytes(audio_bytes)
+                report("Đang trộn giọng gốc với beat Lyria mới bằng FFmpeg...", 82)
+                ok, msg = self.mix_vocal_and_beat(
+                    vocal_path=str(vocals_wav),
+                    beat_path=str(beat_path),
+                    output_path=str(output_path),
+                    vocal_vol=vocal_vol,
+                    beat_vol=beat_vol,
+                )
+                if not ok:
+                    return False, msg, ""
+                report("Hoàn tất remix Hybrid (Vocal gốc + Beat Lyria)!", 100)
+                return True, f"Đã tạo bản remix Hybrid -> {msg}", msg
 
-        final_out = output_path.with_suffix(ext)
-        final_out.write_bytes(audio_bytes)
-        report("Hoàn tất tạo nhạc qua Google Lyria!", 100)
-        return True, f"Đã tạo nhạc ({chosen_model}) -> {final_out}", str(final_out)
+            final_out = output_path.with_suffix(ext)
+            final_out.write_bytes(audio_bytes)
+            report("Hoàn tất tạo nhạc qua Google Lyria!", 100)
+            return True, f"Đã tạo nhạc ({active_model}) -> {final_out}", str(final_out)
+        finally:
+            if beat_path is not None:
+                try:
+                    beat_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if stems_dir is not None:
+                shutil.rmtree(stems_dir, ignore_errors=True)
 
     @staticmethod
     def _extract_interaction_audio(client: genai.Client, interaction: Any) -> tuple[Optional[bytes], str]:
@@ -568,21 +602,33 @@ class MusicRemixService:
                 return False, "fal.ai không trả về status_url / response_url.", ""
 
             pct = 45
-            while True:
+            completed = False
+            for _ in range(120):
                 if cancel_event and cancel_event.is_set():
                     return False, "Đã hủy.", ""
                 st_resp = http.get(status_url, headers=headers, timeout=60.0)
+                if st_resp.status_code >= 400:
+                    return False, f"fal.ai ACE-Step HTTP {st_resp.status_code}: {st_resp.text[:300]}", ""
                 st_data = st_resp.json()
                 status = str(st_data.get("status") or "").upper()
                 if status == "COMPLETED":
+                    completed = True
                     break
                 if status in ("FAILED", "ERROR", "CANCELLED"):
                     return False, f"fal.ai ACE-Step thất bại: {st_data}", ""
                 pct = min(85, pct + 4)
                 report(f"fal.ai ACE-Step đang phối lại ({status or 'IN_PROGRESS'})...", pct)
-                time.sleep(3)
+                if cancel_event:
+                    cancel_event.wait(3.0)
+                else:
+                    time.sleep(3)
+
+            if not completed:
+                return False, "fal.ai ACE-Step vượt quá thời gian chờ (6 phút).", ""
 
             res_resp = http.get(response_url, headers=headers, timeout=60.0)
+            if res_resp.status_code >= 400:
+                return False, f"fal.ai lấy kết quả lỗi HTTP {res_resp.status_code}: {res_resp.text[:300]}", ""
             res_data = res_resp.json()
             out_url = (res_data.get("audio_file") or {}).get("url") or res_data.get("audio_url")
             if not out_url:
@@ -654,7 +700,10 @@ class MusicRemixService:
                     for _ in range(40):
                         if cancel_event and cancel_event.is_set():
                             return False, "Đã hủy.", ""
-                        time.sleep(4)
+                        if cancel_event:
+                            cancel_event.wait(4.0)
+                        else:
+                            time.sleep(4)
                         if on_progress:
                             on_progress("Đang chờ Suno API xử lý...", 65)
                         poll = http.get(
@@ -662,6 +711,8 @@ class MusicRemixService:
                             headers=headers,
                             timeout=60.0,
                         )
+                        if poll.status_code >= 400:
+                            return False, f"Suno API polling lỗi HTTP {poll.status_code}: {poll.text[:300]}", ""
                         pdata = poll.json()
                         items = (pdata.get("data") or {}).get("response", {}).get("sunoData") or []
                         if items and items[0].get("audioUrl"):
@@ -672,6 +723,8 @@ class MusicRemixService:
                     return False, f"Suno API chưa trả về audio_url: {data}", ""
 
                 dl = http.get(audio_out_url, timeout=120.0)
+                if dl.status_code >= 400 or not dl.content:
+                    return False, f"Không tải được audio từ Suno API (HTTP {dl.status_code}).", ""
                 final_out = output_path.with_suffix(".mp3")
                 final_out.parent.mkdir(parents=True, exist_ok=True)
                 final_out.write_bytes(dl.content)
@@ -758,7 +811,7 @@ class MusicRemixService:
             raise FileNotFoundError(f"Không tìm thấy file nhạc gốc: {audio_path}")
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        work_dir = output_dir / "_demucs_tmp"
+        work_dir = output_dir / f"_demucs_tmp_{uuid.uuid4().hex[:8]}"
         work_dir.mkdir(parents=True, exist_ok=True)
 
         proc = subprocess.Popen(
@@ -780,27 +833,58 @@ class MusicRemixService:
             errors="replace",
             creationflags=_CREATE_NO_WINDOW,
         )
-        while proc.poll() is None:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                raise RuntimeError("Đã hủy tách giọng Demucs.")
-            time.sleep(0.5)
+        out_chunks: list[str] = []
 
-        if proc.returncode != 0:
-            out_txt = (proc.stdout.read() if proc.stdout else "")[-500:]
-            raise RuntimeError(f"Demucs tách giọng thất bại:\n{out_txt}")
+        def _drain_stdout() -> None:
+            if not proc.stdout:
+                return
+            try:
+                for line in proc.stdout:
+                    out_chunks.append(line)
+                    if len(out_chunks) > 200:
+                        del out_chunks[: len(out_chunks) - 200]
+            except Exception:
+                pass
 
-        vocals_src = next(work_dir.rglob("vocals.wav"), None)
-        no_vocals_src = next(work_dir.rglob("no_vocals.wav"), None)
-        if not vocals_src or not no_vocals_src:
-            raise RuntimeError("Demucs chạy xong nhưng không tìm thấy vocals.wav / no_vocals.wav.")
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
 
-        vocals_dst = output_dir / f"{src.stem}_vocals.wav"
-        inst_dst = output_dir / f"{src.stem}_instrumental.wav"
-        shutil.copy2(vocals_src, vocals_dst)
-        shutil.copy2(no_vocals_src, inst_dst)
-        shutil.rmtree(work_dir, ignore_errors=True)
-        return vocals_dst, inst_dst
+        try:
+            try:
+                while proc.poll() is None:
+                    if cancel_event and cancel_event.is_set():
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                capture_output=True,
+                                creationflags=_CREATE_NO_WINDOW,
+                            )
+                        else:
+                            proc.terminate()
+                        raise RuntimeError("Đã hủy tách giọng Demucs.")
+                    if cancel_event:
+                        cancel_event.wait(0.3)
+                    else:
+                        time.sleep(0.3)
+            finally:
+                reader.join(timeout=2.0)
+
+            if proc.returncode != 0:
+                out_txt = "".join(out_chunks)[-500:]
+                raise RuntimeError(f"Demucs tách giọng thất bại:\n{out_txt}")
+
+            vocals_src = next(work_dir.rglob("vocals.wav"), None)
+            no_vocals_src = next(work_dir.rglob("no_vocals.wav"), None)
+            if not vocals_src or not no_vocals_src:
+                raise RuntimeError("Demucs chạy xong nhưng không tìm thấy vocals.wav / no_vocals.wav.")
+
+            vocals_dst = output_dir / f"{src.stem}_vocals.wav"
+            inst_dst = output_dir / f"{src.stem}_instrumental.wav"
+            shutil.copy2(vocals_src, vocals_dst)
+            shutil.copy2(no_vocals_src, inst_dst)
+            return vocals_dst, inst_dst
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def mix_vocal_and_beat(
         self,
@@ -890,14 +974,20 @@ class MusicRemixService:
         if cli_tpl:
             final_out = output_path.with_suffix(".wav")
             final_out.parent.mkdir(parents=True, exist_ok=True)
-            cmd_str = (
-                cli_tpl.replace("{input}", str(src))
-                .replace("{output}", str(final_out))
-                .replace("{tags}", tags)
-            )
+            raw_tokens = shlex.split(cli_tpl, posix=(os.name != "nt"))
+            cmd_tokens: list[str] = []
+            for tok in raw_tokens:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                    tok = tok[1:-1]
+                tok = (
+                    tok.replace("{input}", str(src))
+                    .replace("{output}", str(final_out))
+                    .replace("{tags}", tags)
+                )
+                cmd_tokens.append(tok)
             report("Đang chạy Local ACE-Step CLI...", 40)
             res = subprocess.run(
-                shlex.split(cmd_str),
+                cmd_tokens,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -919,56 +1009,63 @@ class MusicRemixService:
                 "",
             )
 
-        report("Bước 1/3: Đang tách giọng hát gốc bằng Demucs...", 15)
-        stems_dir = output_path.parent / f"_stems_{int(time.time())}"
-        vocals_wav, _inst = self.separate_stems_demucs(audio_path, stems_dir, cancel_event)
+        stems_dir = output_path.parent / f"_stems_{uuid.uuid4().hex[:8]}"
+        try:
+            report("Bước 1/3: Đang tách giọng hát gốc bằng Demucs...", 15)
+            vocals_wav, _inst = self.separate_stems_demucs(audio_path, stems_dir, cancel_event)
 
-        if cancel_event and cancel_event.is_set():
-            return False, "Đã hủy.", ""
+            if cancel_event and cancel_event.is_set():
+                return False, "Đã hủy.", ""
 
-        report("Bước 2/3: Đang sinh beat mới bằng MusicGen-Small (Local GPU)...", 50)
-        import torch
-        from transformers import AutoProcessor, MusicgenForConditionalGeneration
+            report("Bước 2/3: Đang sinh beat mới bằng MusicGen-Small (Local GPU)...", 50)
+            import torch
+            from transformers import AutoProcessor, MusicgenForConditionalGeneration
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.float16 if device == "cuda" else torch.float32
-        processor = AutoProcessor.from_pretrained("facebook/musicgen-small")
-        model = MusicgenForConditionalGeneration.from_pretrained(
-            "facebook/musicgen-small", torch_dtype=dtype
-        ).to(device)
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            dtype = torch.float16 if device == "cuda" else torch.float32
+            processor = None
+            model = None
+            try:
+                processor = AutoProcessor.from_pretrained("facebook/musicgen-small")
+                model = MusicgenForConditionalGeneration.from_pretrained(
+                    "facebook/musicgen-small", torch_dtype=dtype
+                ).to(device)
 
-        prompt_text = f"instrumental only, no vocals, {preset.arrangement_prompt}"
-        if custom_style.strip():
-            prompt_text += f", {custom_style.strip()}"
+                prompt_text = f"instrumental only, no vocals, {preset.arrangement_prompt}"
+                if custom_style.strip():
+                    prompt_text += f", {custom_style.strip()}"
 
-        inputs = processor(text=[prompt_text], padding=True, return_tensors="pt").to(device)
-        with torch.no_grad():
-            audio_values = model.generate(**inputs, max_new_tokens=768)  # ~15s seamless loop
+                inputs = processor(text=[prompt_text], padding=True, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    audio_values = model.generate(**inputs, max_new_tokens=768)  # ~15s seamless loop
 
-        beat_np = audio_values[0, 0].detach().cpu().float().numpy()
-        beat_pcm = (beat_np.clip(-1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-        beat_wav = stems_dir / "musicgen_beat.wav"
-        sr = int(getattr(model.config.audio_encoder, "sampling_rate", 32000))
-        with wave.open(str(beat_wav), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            wf.writeframes(beat_pcm)
+                beat_np = audio_values[0, 0].detach().cpu().float().numpy()
+                beat_pcm = (beat_np.clip(-1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                beat_wav = stems_dir / "musicgen_beat.wav"
+                sr = int(getattr(model.config.audio_encoder, "sampling_rate", 32000))
+                with wave.open(str(beat_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(beat_pcm)
+            finally:
+                model = None
+                processor = None
+                if device == "cuda":
+                    torch.cuda.empty_cache()
 
-        if device == "cuda":
-            del model
-            torch.cuda.empty_cache()
+            report("Bước 3/3: Đang trộn giọng gốc + beat mới bằng FFmpeg...", 85)
+            ok, mixed = self.mix_vocal_and_beat(
+                vocal_path=str(vocals_wav),
+                beat_path=str(beat_wav),
+                output_path=str(output_path),
+                vocal_vol=vocal_vol,
+                beat_vol=beat_vol,
+            )
+            if not ok:
+                return False, mixed, ""
 
-        report("Bước 3/3: Đang trộn giọng gốc + beat mới bằng FFmpeg...", 85)
-        ok, mixed = self.mix_vocal_and_beat(
-            vocal_path=str(vocals_wav),
-            beat_path=str(beat_wav),
-            output_path=str(output_path),
-            vocal_vol=vocal_vol,
-            beat_vol=beat_vol,
-        )
-        if not ok:
-            return False, mixed, ""
-
-        report("Hoàn tất remix Local AI!", 100)
-        return True, f"Đã remix Local AI (Demucs + MusicGen) -> {mixed}", mixed
+            report("Hoàn tất remix Local AI!", 100)
+            return True, f"Đã remix Local AI (Demucs + MusicGen) -> {mixed}", mixed
+        finally:
+            shutil.rmtree(stems_dir, ignore_errors=True)

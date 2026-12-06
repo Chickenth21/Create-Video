@@ -11,9 +11,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from app.config import AppConfig, load_config
 from app.core.timeline import EditTimeline
 from app.providers.tts_provider import split_text_to_timed_segments
 from app.services.auto_edit_service import generate_srt_subtitles
+from app.services.ffmpeg_service import probe_stream_info
 
 
 def _uid() -> str:
@@ -71,13 +73,17 @@ def _make_text_material(
         },
         ensure_ascii=False,
     )
+    r_int, g_int, b_int = (
+        max(0, min(255, int(round(c * 255)))) for c in fill_rgb
+    )
+    text_hex = f"#{r_int:02x}{g_int:02x}{b_int:02x}"
     mat: dict[str, Any] = {
         "id": mat_id,
         "type": "subtitle" if not has_bg else "text",
         "content": content_json,
         "alignment": alignment,
         "font_size": font_size,
-        "text_color": "#ffffff",
+        "text_color": text_hex,
         "border_color": "#000000",
         "border_width": 0.08,
         "background_alpha": 0.72 if has_bg else 0.0,
@@ -109,13 +115,14 @@ class CapCutExportService:
         parent = Path(target_parent_dir)
         parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        draft_name = f"{_safe_folder_name(timeline.project_title)}_{stamp}"
+        draft_name = f"{_safe_folder_name(timeline.project_title)}_{stamp}_{uuid.uuid4().hex[:4]}"
         draft_dir = parent / draft_name
         resources_dir = draft_dir / "Resources"
         resources_dir.mkdir(parents=True, exist_ok=True)
 
         draft_id = _uid()
         now_us = int(time.time() * 1_000_000)
+        cfg = load_config()
 
         def stage_media(src_path: str, prefix: str) -> str:
             src = Path(src_path)
@@ -123,12 +130,22 @@ class CapCutExportService:
                 return str(src.resolve())
             dest_name = f"{prefix}_{src.name}"
             dest = resources_dir / dest_name
-            if not dest.exists():
-                shutil.copy2(src, dest)
+            shutil.copy2(src, dest)
             return str(dest.resolve())
 
-        schedule = EditTimeline.compute_schedule_for(clips)
-        total_sec = round(schedule[-1][0] + schedule[-1][1], 3)
+        # CapCut main video track requires contiguous non-overlapping target_timerange segments
+        schedule: list[tuple[float, float, float]] = []
+        cursor = 0.0
+        for idx, clip in enumerate(clips):
+            dur_s = max(1.0, float(clip.duration or 4.0))
+            if idx < len(clips) - 1 and clip.transition in ("fade", "dissolve"):
+                next_dur = max(1.0, float(clips[idx + 1].duration or 4.0))
+                trans_s = round(max(0.15, min(float(clip.transition_duration or 0.45), min(dur_s, next_dur) * 0.35)), 3)
+            else:
+                trans_s = 0.0
+            schedule.append((round(cursor, 3), round(dur_s, 3), trans_s))
+            cursor += dur_s
+        total_sec = round(cursor, 3)
         total_us = _to_us(total_sec)
 
         materials_videos: list[dict[str, Any]] = []
@@ -155,6 +172,21 @@ class CapCutExportService:
             is_photo = clip.source_type == "keyframe"
             dur_us = _to_us(dur_s)
             start_us = _to_us(start_s)
+            src_info = probe_stream_info(clip.media_path, cfg) if not is_photo else {}
+            mat_w = src_info.get("width") or timeline.width
+            mat_h = src_info.get("height") or timeline.height
+            spd = max(0.5, min(2.0, float(clip.speed or 1.0)))
+            src_trim_start_us = _to_us(clip.trim_start)
+            if is_photo:
+                src_dur_us = dur_us
+                mat_dur_us = dur_us
+                has_src_audio = False
+            else:
+                real_dur_s = float(src_info.get("duration") or dur_s)
+                mat_dur_us = max(dur_us, _to_us(real_dur_s))
+                avail_us = max(0, mat_dur_us - src_trim_start_us)
+                src_dur_us = min(avail_us, _to_us(dur_s * spd)) if avail_us > 0 else dur_us
+                has_src_audio = bool(src_info.get("has_audio", True))
 
             materials_videos.append(
                 {
@@ -162,13 +194,13 @@ class CapCutExportService:
                     "type": "photo" if is_photo else "video",
                     "path": staged_media,
                     "material_name": Path(staged_media).name,
-                    "duration": dur_us,
-                    "width": timeline.width,
-                    "height": timeline.height,
-                    "has_audio": not is_photo,
+                    "duration": mat_dur_us,
+                    "width": mat_w,
+                    "height": mat_h,
+                    "has_audio": has_src_audio,
                 }
             )
-            materials_speeds.append({"id": spd_id, "mode": 0, "speed": clip.speed, "type": "speed"})
+            materials_speeds.append({"id": spd_id, "mode": 0, "speed": spd, "type": "speed"})
             materials_canvases.append(
                 {
                     "id": cvs_id,
@@ -181,14 +213,14 @@ class CapCutExportService:
             meta_materials.append(
                 {
                     "create_time": int(time.time()),
-                    "duration": dur_us,
+                    "duration": mat_dur_us,
                     "extra_info": Path(staged_media).name,
                     "file_Path": staged_media,
-                    "height": timeline.height,
+                    "height": mat_h,
                     "id": vid_id,
                     "metetype": "photo" if is_photo else "video",
                     "type": 0,
-                    "width": timeline.width,
+                    "width": mat_w,
                 }
             )
 
@@ -211,9 +243,9 @@ class CapCutExportService:
                     "id": _uid(),
                     "material_id": vid_id,
                     "extra_material_refs": extra_refs,
-                    "source_timerange": {"start": _to_us(clip.trim_start), "duration": dur_us},
+                    "source_timerange": {"start": src_trim_start_us, "duration": src_dur_us},
                     "target_timerange": {"start": start_us, "duration": dur_us},
-                    "speed": clip.speed,
+                    "speed": spd,
                     "volume": 0.0 if (clip.audio_path and Path(clip.audio_path).is_file()) else 1.0,
                     "visible": True,
                     "clip": {
@@ -320,37 +352,46 @@ class CapCutExportService:
                     }
                 )
 
-        # BGM track
+        # BGM track (loop short BGM tracks cleanly to cover total_us)
         if timeline.bgm_path and Path(timeline.bgm_path).is_file():
             staged_bgm = stage_media(timeline.bgm_path, "bgm")
-            bgm_id = _uid()
-            bgm_spd_id = _uid()
-            smap_id = _uid()
-            vsep_id = _uid()
-            materials_audios.append(
-                {
-                    "id": bgm_id,
-                    "type": "music",
-                    "path": staged_bgm,
-                    "name": Path(staged_bgm).name,
-                    "duration": total_us,
-                }
-            )
-            materials_speeds.append({"id": bgm_spd_id, "mode": 0, "speed": 1.0, "type": "speed"})
-            materials_sound_maps.append({"id": smap_id, "type": "none", "audio_channel_mapping": 0})
-            materials_vocal_seps.append({"id": vsep_id, "choice": 0, "type": "vocal_separation"})
-            bgm_segments.append(
-                {
-                    "id": _uid(),
-                    "material_id": bgm_id,
-                    "extra_material_refs": [bgm_spd_id, smap_id, vsep_id],
-                    "source_timerange": {"start": 0, "duration": total_us},
-                    "target_timerange": {"start": 0, "duration": total_us},
-                    "speed": 1.0,
-                    "volume": round(max(0.0, min(1.0, timeline.bgm_volume)), 2),
-                    "visible": True,
-                }
-            )
+            bgm_info = probe_stream_info(staged_bgm, cfg)
+            bgm_real_us = _to_us(bgm_info.get("duration") or total_sec) or total_us
+            bgm_cursor_us = 0
+            bgm_vol = round(max(0.0, min(1.0, timeline.bgm_volume)), 2)
+            while bgm_cursor_us < total_us:
+                seg_len_us = min(bgm_real_us, total_us - bgm_cursor_us)
+                if seg_len_us <= 0:
+                    break
+                bgm_id = _uid()
+                bgm_spd_id = _uid()
+                smap_id = _uid()
+                vsep_id = _uid()
+                materials_audios.append(
+                    {
+                        "id": bgm_id,
+                        "type": "music",
+                        "path": staged_bgm,
+                        "name": Path(staged_bgm).name,
+                        "duration": bgm_real_us,
+                    }
+                )
+                materials_speeds.append({"id": bgm_spd_id, "mode": 0, "speed": 1.0, "type": "speed"})
+                materials_sound_maps.append({"id": smap_id, "type": "none", "audio_channel_mapping": 0})
+                materials_vocal_seps.append({"id": vsep_id, "choice": 0, "type": "vocal_separation"})
+                bgm_segments.append(
+                    {
+                        "id": _uid(),
+                        "material_id": bgm_id,
+                        "extra_material_refs": [bgm_spd_id, smap_id, vsep_id],
+                        "source_timerange": {"start": 0, "duration": seg_len_us},
+                        "target_timerange": {"start": bgm_cursor_us, "duration": seg_len_us},
+                        "speed": 1.0,
+                        "volume": bgm_vol,
+                        "visible": True,
+                    }
+                )
+                bgm_cursor_us += seg_len_us
 
         tracks: list[dict[str, Any]] = [
             {"id": _uid(), "type": "video", "attribute": 0, "flag": 0, "segments": video_segments}
@@ -389,6 +430,18 @@ class CapCutExportService:
             "tracks": tracks,
         }
 
+        meta_audios = [
+            {
+                "create_time": int(time.time()),
+                "duration": aud.get("duration", total_us),
+                "extra_info": aud.get("name", ""),
+                "file_Path": aud.get("path", ""),
+                "id": aud["id"],
+                "metetype": "music",
+                "type": 1,
+            }
+            for aud in materials_audios
+        ]
         draft_meta = {
             "draft_id": draft_id,
             "draft_name": draft_name,
@@ -397,7 +450,10 @@ class CapCutExportService:
             "tm_duration": total_us,
             "tm_draft_create": now_us,
             "tm_draft_modified": now_us,
-            "draft_materials": [{"type": 0, "value": meta_materials}],
+            "draft_materials": [
+                {"type": 0, "value": meta_materials},
+                {"type": 1, "value": meta_audios},
+            ],
         }
 
         (draft_dir / "draft_content.json").write_text(

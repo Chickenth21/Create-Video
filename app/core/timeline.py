@@ -7,12 +7,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.models import DramaProject
+from app.models import DramaProject, safe_float, safe_int
 from app.providers.tts_provider import split_text_to_timed_segments
 
 KEN_BURNS_MODES = ("none", "zoom_in", "zoom_out", "pan_left", "pan_right")
 TRANSITION_MODES = ("cut", "fade", "dissolve")
 _DEFAULT_KEN_BURNS_CYCLE = ("zoom_in", "pan_right", "zoom_out", "pan_left")
+_SUPPORTED_FPS = (24, 25, 30, 60)
 
 
 def resolve_dimensions(aspect_ratio: str, resolution: str) -> tuple[int, int]:
@@ -40,8 +41,8 @@ class SubtitleCue:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SubtitleCue:
-        start = max(0.0, float(data.get("start", 0.0) or 0.0))
-        end = max(start + 0.1, float(data.get("end", start + 1.0) or (start + 1.0)))
+        start = max(0.0, safe_float(data.get("start"), 0.0))
+        end = max(start + 0.1, safe_float(data.get("end"), start + 1.0))
         return cls(
             start=round(start, 3),
             end=round(end, 3),
@@ -92,41 +93,31 @@ class TimelineClip:
         if trans not in TRANSITION_MODES:
             trans = "cut"
 
-        try:
-            dur = max(1.0, min(60.0, float(data.get("duration", 4.0) or 4.0)))
-        except (TypeError, ValueError):
-            dur = 4.0
-
-        try:
-            tdur = max(0.0, min(2.0, float(data.get("transition_duration", 0.45) or 0.45)))
-        except (TypeError, ValueError):
-            tdur = 0.45
-
-        try:
-            spd = max(0.5, min(2.0, float(data.get("speed", 1.0) or 1.0)))
-        except (TypeError, ValueError):
-            spd = 1.0
-
-        try:
-            adur = max(0.0, float(data.get("audio_duration", 0.0) or 0.0))
-        except (TypeError, ValueError):
-            adur = 0.0
+        dur = max(1.0, min(600.0, safe_float(data.get("duration"), 4.0)))
+        tdur = max(0.0, min(2.0, safe_float(data.get("transition_duration"), 0.45)))
+        spd = max(0.5, min(2.0, safe_float(data.get("speed"), 1.0)))
+        adur = max(0.0, safe_float(data.get("audio_duration"), 0.0))
+        t_start = max(0.0, safe_float(data.get("trim_start"), 0.0))
+        t_end = max(0.0, safe_float(data.get("trim_end"), 0.0))
 
         raw_cues = data.get("subtitle_cues") or []
-        cues = [
-            SubtitleCue.from_dict(item)
-            for item in raw_cues
-            if isinstance(item, dict) and str(item.get("text") or "").strip()
-        ]
+        cues: list[SubtitleCue] = []
+        for item in raw_cues:
+            if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+                continue
+            cue = SubtitleCue.from_dict(item)
+            cue.start = max(0.0, min(dur, cue.start))
+            cue.end = max(cue.start, min(dur, cue.end))
+            cues.append(cue)
 
         return cls(
             shot_id=str(data.get("shot_id") or ""),
-            index=max(1, int(data.get("index", 1) or 1)),
+            index=max(1, safe_int(data.get("index"), 1)),
             source_type=src_type,
             media_path=str(data.get("media_path") or ""),
             duration=round(dur, 2),
-            trim_start=max(0.0, float(data.get("trim_start", 0.0) or 0.0)),
-            trim_end=max(0.0, float(data.get("trim_end", 0.0) or 0.0)),
+            trim_start=round(t_start, 3),
+            trim_end=round(t_end, 3),
             speed=round(spd, 2),
             ken_burns=kb,
             transition=trans,
@@ -194,8 +185,10 @@ class EditTimeline:
         return self.compute_schedule_for(self.clips)
 
     def total_duration(self) -> float:
-        """Compute total timeline duration in seconds accounting for transition overlaps."""
-        sched = self.compute_clip_schedule()
+        """Compute total playable timeline duration in seconds accounting for transition overlaps."""
+        playable = self.playable_clips()
+        target = playable if playable else self.clips
+        sched = self.compute_schedule_for(target)
         if not sched:
             return 0.0
         last_start, last_dur, _ = sched[-1]
@@ -215,17 +208,12 @@ class EditTimeline:
         if mode not in ("animatic", "final"):
             mode = "final"
         aspect = str(data.get("aspect_ratio") or "16:9").strip()
-        width = max(360, int(data.get("width", 1280) or 1280))
-        height = max(360, int(data.get("height", 720) or 720))
-        fps = 30 if int(data.get("fps", 24) or 24) == 30 else 24
-        try:
-            bgm_vol = max(0.0, min(1.0, float(data.get("bgm_volume", 0.18))))
-        except (TypeError, ValueError):
-            bgm_vol = 0.18
-        try:
-            pad_s = max(0.0, min(3.0, float(data.get("pad_seconds", 0.35))))
-        except (TypeError, ValueError):
-            pad_s = 0.35
+        width = max(360, safe_int(data.get("width"), 1280))
+        height = max(360, safe_int(data.get("height"), 720))
+        raw_fps = safe_int(data.get("fps"), 24)
+        fps = raw_fps if raw_fps in _SUPPORTED_FPS else 24
+        bgm_vol = max(0.0, min(1.0, safe_float(data.get("bgm_volume"), 0.18)))
+        pad_s = max(0.0, min(3.0, safe_float(data.get("pad_seconds"), 0.35)))
 
         raw_clips = data.get("clips") or []
         clips = [
@@ -250,7 +238,7 @@ class EditTimeline:
             pad_seconds=round(pad_s, 2),
             burn_subtitles=bool(data.get("burn_subtitles", True)),
             burn_hud=bool(data.get("burn_hud", True)),
-            subtitle_font_size=max(20, min(90, int(data.get("subtitle_font_size", 42) or 42))),
+            subtitle_font_size=max(20, min(90, safe_int(data.get("subtitle_font_size"), 42))),
             clips=clips,
         )
 
@@ -307,13 +295,17 @@ def build_timeline_from_project(
         cues: list[SubtitleCue] = []
         if shot.subtitle_segments:
             for seg in shot.subtitle_segments:
+                if not isinstance(seg, dict):
+                    continue
                 txt = str(seg.get("text") or "").strip()
                 if not txt:
                     continue
+                seg_start = max(0.0, min(dur - 0.1, safe_float(seg.get("start"), 0.0)))
+                seg_end = min(dur, max(seg_start + 0.1, safe_float(seg.get("end"), dur)))
                 cues.append(
                     SubtitleCue(
-                        start=round(max(0.0, float(seg.get("start", 0.0) or 0.0)), 3),
-                        end=round(max(0.2, float(seg.get("end", dur) or dur)), 3),
+                        start=round(seg_start, 3),
+                        end=round(seg_end, 3),
                         text=txt,
                         speaker=shot.speaker,
                     )
@@ -357,7 +349,7 @@ def build_timeline_from_project(
         aspect_ratio=project.aspect_ratio or "16:9",
         width=width,
         height=height,
-        fps=30 if fps == 30 else 24,
+        fps=fps if fps in _SUPPORTED_FPS else 24,
         bgm_path=project.bgm_path,
         bgm_volume=project.bgm_volume,
         enable_ducking=enable_ducking,

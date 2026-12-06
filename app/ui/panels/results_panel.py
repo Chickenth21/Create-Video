@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,6 +31,7 @@ from app.config import AppConfig
 from app.models import TaskStatus, VideoMode, VideoTask
 from app.services.ffmpeg_service import FFmpegService
 from app.services.task_queue import TaskQueueManager
+from app.ui.panels._desktop_utils import open_path_safely, reveal_in_explorer_safely
 from app.ui.widgets.async_worker import AsyncCallThread
 from app.ui.widgets.flow_layout import FlowLayout
 
@@ -61,7 +60,12 @@ class ResultsPanel(QWidget):
         self.config = config
         self.queue = queue_manager
         self._ffmpeg_thread: Optional[AsyncCallThread] = None
+        self._extract_thread: Optional[AsyncCallThread] = None
         self._checked_ids: set[str] = set()
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self.refresh_table)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -84,7 +88,7 @@ class ResultsPanel(QWidget):
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Tìm theo prompt hoặc ID...")
-        self.search_edit.textChanged.connect(self.refresh_table)
+        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         filter_row.addWidget(self.search_edit, 1)
 
         self.stats_label = QLabel("Tổng: 0")
@@ -198,6 +202,20 @@ class ResultsPanel(QWidget):
         """Refresh active configuration."""
         self.config = config
 
+    def stop_workers(self) -> None:
+        """Stop FFmpeg merge/extract threads cleanly before exit."""
+        self._search_timer.stop()
+        for attr in ("_ffmpeg_thread", "_extract_thread"):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.request_cancel()
+                        worker.wait(2000)
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
+
     def append_log(self, text: str) -> None:
         """Append a log line and auto-scroll."""
         self.log_view.appendPlainText(text)
@@ -205,7 +223,7 @@ class ResultsPanel(QWidget):
     def _filtered_tasks(self) -> list[VideoTask]:
         status_val = self.status_filter.currentData()
         query = self.search_edit.text().strip().lower()
-        tasks = list(reversed(self.queue.tasks))
+        tasks = list(reversed(self.queue.list_tasks_snapshot()))
         result: list[VideoTask] = []
         for task in tasks:
             if status_val != "all" and task.status.value != status_val:
@@ -216,13 +234,14 @@ class ResultsPanel(QWidget):
         return result
 
     def _update_stats_label(self) -> None:
-        total = len(self.queue.tasks)
-        pending = sum(1 for t in self.queue.tasks if t.status == TaskStatus.PENDING)
+        all_tasks = self.queue.list_tasks_snapshot()
+        total = len(all_tasks)
+        pending = sum(1 for t in all_tasks if t.status == TaskStatus.PENDING)
         running = sum(
-            1 for t in self.queue.tasks if t.status in (TaskStatus.RUNNING, TaskStatus.DOWNLOADING)
+            1 for t in all_tasks if t.status in (TaskStatus.RUNNING, TaskStatus.DOWNLOADING)
         )
-        done = sum(1 for t in self.queue.tasks if t.status == TaskStatus.COMPLETED)
-        failed = sum(1 for t in self.queue.tasks if t.status == TaskStatus.FAILED)
+        done = sum(1 for t in all_tasks if t.status == TaskStatus.COMPLETED)
+        failed = sum(1 for t in all_tasks if t.status == TaskStatus.FAILED)
         self.stats_label.setText(
             f"Tổng: {total} · Chờ: {pending} · Chạy: {running} · Xong: {done} · Lỗi: {failed}"
         )
@@ -365,7 +384,12 @@ class ResultsPanel(QWidget):
 
     def _selected_task_ids(self) -> list[str]:
         if self._checked_ids:
-            return [t.id for t in self.queue.tasks if t.id in self._checked_ids]
+            visible_ids = {t.id for t in self._filtered_tasks()}
+            return [
+                t.id
+                for t in self.queue.list_tasks_snapshot()
+                if t.id in self._checked_ids and t.id in visible_ids
+            ]
         row = self.table.currentRow()
         if row >= 0:
             item = self.table.item(row, 1)
@@ -374,12 +398,12 @@ class ResultsPanel(QWidget):
         return []
 
     def _open_video(self, path: str) -> None:
-        if path and Path(path).is_file():
-            os.startfile(path)
+        if path:
+            open_path_safely(self, path, title="Không thể mở video")
 
     def _reveal_in_explorer(self, path: str) -> None:
-        if path and Path(path).is_file():
-            subprocess.Popen(["explorer", "/select,", str(Path(path).resolve())])
+        if path:
+            reveal_in_explorer_safely(self, path)
 
     def _retry_selected(self) -> None:
         ids = self._selected_task_ids()
@@ -446,6 +470,8 @@ class ResultsPanel(QWidget):
         self.queue.add_tasks([edit_task], auto_start=True)
 
     def _extract_last_frame(self) -> None:
+        if self._extract_thread is not None and self._extract_thread.isRunning():
+            return
         ids = self._selected_task_ids()
         if len(ids) != 1:
             QMessageBox.information(self, "Chọn 1 video", "Vui lòng chọn đúng 1 video để trích frame cuối.")
@@ -458,7 +484,25 @@ class ResultsPanel(QWidget):
         ff = FFmpegService(self.config)
         frames_dir = Path(self.config.output_dir) / "frames"
         out_img = frames_dir / f"last_frame_{task.id}_{int(time.time())}.jpg"
-        ok, msg = ff.extract_last_frame(task.output_path, str(out_img))
+        self.extract_frame_btn.setEnabled(False)
+        self.extract_frame_btn.setText("⏳ Đang trích...")
+
+        def do_extract() -> tuple[bool, str]:
+            return ff.extract_last_frame(task.output_path, str(out_img))
+
+        self._extract_thread = AsyncCallThread(do_extract, parent=self)
+        self._extract_thread.finished_ok.connect(
+            lambda res: self._on_extract_done(res[0], res[1], str(out_img))
+        )
+        self._extract_thread.finished_err.connect(
+            lambda err: self._on_extract_done(False, err, str(out_img))
+        )
+        self._extract_thread.start()
+
+    def _on_extract_done(self, ok: bool, msg: str, out_img: str) -> None:
+        self._extract_thread = None
+        self.extract_frame_btn.setEnabled(True)
+        self.extract_frame_btn.setText("🖼 Trích frame cuối")
         if not ok:
             QMessageBox.warning(self, "Lỗi trích frame", msg)
             return
@@ -473,9 +517,9 @@ class ResultsPanel(QWidget):
 
         clicked = box.clickedButton()
         if clicked == btn_start_end:
-            self.send_frame_requested.emit(str(out_img), "start_end")
+            self.send_frame_requested.emit(out_img, "start_end")
         elif clicked == btn_img2vid:
-            self.send_frame_requested.emit(str(out_img), "image_to_video")
+            self.send_frame_requested.emit(out_img, "image_to_video")
 
     def _merge_selected_videos(self) -> None:
         ids = self._selected_task_ids()
@@ -526,6 +570,7 @@ class ResultsPanel(QWidget):
         self._ffmpeg_thread.start()
 
     def _on_merge_done(self, ok: bool, msg: str, save_path: str) -> None:
+        self._ffmpeg_thread = None
         self.merge_btn.setEnabled(True)
         self.merge_btn.setText("🎬 Ghép video")
         self.append_log(msg)
@@ -537,6 +582,6 @@ class ResultsPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply == QMessageBox.Yes and Path(save_path).is_file():
-                os.startfile(save_path)
+                open_path_safely(self, save_path, title="Không thể mở video")
         else:
             QMessageBox.warning(self, "Ghép video thất bại", msg)

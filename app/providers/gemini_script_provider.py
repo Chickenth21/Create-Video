@@ -43,7 +43,12 @@ def parse_storyboard_json(raw_text: str) -> dict[str, Any]:
     if fence_match:
         cleaned = fence_match.group(1).strip()
 
-    data = json.loads(cleaned)
+    # Recover illegal trailing commas emitted by some fast LLM models
+    cleaned_no_trailing = re.sub(r",\s*([\]}])", r"\1", cleaned)
+    try:
+        data = json.loads(cleaned_no_trailing)
+    except json.JSONDecodeError:
+        data = json.loads(cleaned)
     if not isinstance(data, dict):
         raise ValueError("Dữ liệu phân cảnh JSON không hợp lệ (không phải object).")
 
@@ -150,7 +155,7 @@ class GeminiScriptProvider(ScriptProvider):
             api_key=api_key,
             http_options=types.HttpOptions(
                 api_version="v1beta",
-                timeout=60000,
+                timeout=120000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
@@ -250,7 +255,8 @@ Rules:
 
         last_exc: Optional[Exception] = None
         for model_name in candidates:
-            for use_fast_thinking in (True, False):
+            thinking_modes = (False,) if "flash-lite" in model_name.lower() else (True, False)
+            for use_fast_thinking in thinking_modes:
                 try:
                     cfg_kwargs: dict[str, Any] = {
                         "system_instruction": system_instruction,
@@ -270,8 +276,6 @@ Rules:
                 except Exception as exc:
                     last_exc = exc
                     err_str = str(exc)
-                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                        raise _format_quota_or_api_error(exc, model_name) from exc
                     if use_fast_thinking and (
                         "400" in err_str or "INVALID_ARGUMENT" in err_str or "thinking" in err_str.lower()
                     ):

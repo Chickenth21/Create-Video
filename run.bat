@@ -17,6 +17,12 @@ if not exist ".venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
+) else (
+    ".venv\Scripts\python.exe" -c "import PySide6, google.genai, PIL, edge_tts, requests, aiohttp" >nul 2>&1
+    if errorlevel 1 (
+        echo [Cap nhat] Dang bo sung thu vien con thieu tu requirements.txt...
+        ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    )
 )
 
 ".venv\Scripts\python.exe" main.py

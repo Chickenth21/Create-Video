@@ -21,6 +21,9 @@ from PySide6.QtWidgets import (
 )
 
 
+from app.ui.panels._desktop_utils import open_path_safely, reveal_in_explorer_safely
+
+
 class ZoomableImageDialog(QDialog):
     """Resizable lightbox viewer supporting mouse-wheel zoom, drag pan, fit/1:1, and gallery prev/next."""
 
@@ -55,8 +58,10 @@ class ZoomableImageDialog(QDialog):
                     (i for i, p in enumerate(self._paths) if str(p.resolve()) == target_res),
                     0,
                 )
+        elif self._paths:
+            self._index = 0
         else:
-            self._paths = [Path(image_path)]
+            self._paths = [Path(image_path)] if image_path else []
             self._index = 0
 
         self._source_pixmap = QPixmap()
@@ -188,11 +193,21 @@ class ZoomableImageDialog(QDialog):
 
         self._load_current_image()
 
-    def _current_path(self) -> Path:
+    def _current_path(self) -> Optional[Path]:
+        if not self._paths or not (0 <= self._index < len(self._paths)):
+            return None
         return self._paths[self._index]
 
     def _load_current_image(self) -> None:
         cur = self._current_path()
+        if cur is None:
+            self._source_pixmap = QPixmap()
+            self.setWindowTitle(self._base_title)
+            for w in (self.prev_btn, self.index_lbl, self.next_btn):
+                w.setVisible(False)
+            self.meta_label.setText("Không có ảnh hợp lệ để hiển thị.")
+            self._apply_zoom_render()
+            return
         self._source_pixmap = QPixmap(str(cur))
         self.setWindowTitle(f"{self._base_title} — {cur.name}")
 
@@ -290,13 +305,13 @@ class ZoomableImageDialog(QDialog):
 
     def _open_with_photos(self) -> None:
         cur = self._current_path()
-        if cur.is_file():
-            os.startfile(str(cur))
+        if cur is not None:
+            open_path_safely(self, cur, title="Không thể mở ảnh")
 
     def _reveal_file(self) -> None:
         cur = self._current_path()
-        if cur.is_file():
-            subprocess.Popen(["explorer", "/select,", str(cur.resolve())])
+        if cur is not None:
+            reveal_in_explorer_safely(self, cur)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -332,13 +347,14 @@ class ZoomableImageDialog(QDialog):
                     self._zoom_out()
                 return True
             if etype == QEvent.MouseButtonDblClick and isinstance(event, QMouseEvent):
-                if self._fit_mode or self._zoom < 1.4:
-                    self._fit_mode = False
-                    self._zoom = 1.5
-                    self._apply_zoom_render()
-                else:
-                    self._zoom_fit()
-                return True
+                if event.button() == Qt.LeftButton:
+                    if self._fit_mode or self._zoom < 1.4:
+                        self._fit_mode = False
+                        self._zoom = 1.5
+                        self._apply_zoom_render()
+                    else:
+                        self._zoom_fit()
+                    return True
             if etype == QEvent.MouseButtonPress and isinstance(event, QMouseEvent):
                 if event.button() == Qt.LeftButton:
                     self._dragging = True
@@ -355,7 +371,7 @@ class ZoomableImageDialog(QDialog):
                 vbar.setValue(vbar.value() - diff.y())
                 return True
             if etype == QEvent.MouseButtonRelease and isinstance(event, QMouseEvent):
-                if self._dragging:
+                if event.button() == Qt.LeftButton and self._dragging:
                     self._dragging = False
                     self.image_label.setCursor(
                         Qt.OpenHandCursor if not self._fit_mode and self._zoom > 1.0 else Qt.ArrowCursor

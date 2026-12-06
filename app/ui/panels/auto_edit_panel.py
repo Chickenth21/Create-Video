@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -60,6 +60,7 @@ from app.providers.tts_provider import TTSProvider, split_text_to_timed_segments
 from app.services.ai_edit_planner import AIEditPlanner
 from app.services.auto_edit_service import AutoEditService
 from app.services.capcut_export_service import CapCutExportService, detect_capcut_drafts_dir
+from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.widgets.async_worker import AsyncCallThread
 from app.ui.widgets.flow_layout import FlowLayout
 
@@ -176,7 +177,16 @@ class AutoEditPanel(QWidget):
         self._tts_worker: Optional[_BatchTTSWorker] = None
         self._render_worker: Optional[_RenderWorker] = None
         self._ai_worker: Optional[AsyncCallThread] = None
+        self._capcut_worker: Optional[AsyncCallThread] = None
         self._last_output_video: str = ""
+        self._inspector_save_timer = QTimer(self)
+        self._inspector_save_timer.setSingleShot(True)
+        self._inspector_save_timer.setInterval(350)
+        self._inspector_save_timer.timeout.connect(self._commit_inspector_to_clip)
+        self._bgm_save_timer = QTimer(self)
+        self._bgm_save_timer.setSingleShot(True)
+        self._bgm_save_timer.setInterval(300)
+        self._bgm_save_timer.timeout.connect(self._on_mastering_changed)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -209,7 +219,7 @@ class AutoEditPanel(QWidget):
         top_flow.addWidget(self.mode_combo)
 
         self.res_combo = QComboBox()
-        self.res_combo.addItems(["720p", "1080p"])
+        self.res_combo.addItems(["720p", "1080p", "4k"])
         self.res_combo.currentIndexChanged.connect(self._on_output_settings_changed)
         top_flow.addWidget(self.res_combo)
 
@@ -447,8 +457,8 @@ class AutoEditPanel(QWidget):
         self.clip_kb_combo.currentIndexChanged.connect(self._save_inspector_to_clip)
         self.clip_trans_combo.currentIndexChanged.connect(self._save_inspector_to_clip)
         self.clip_trans_dur_spin.valueChanged.connect(self._save_inspector_to_clip)
-        self.clip_dialogue_edit.textChanged.connect(self._save_inspector_to_clip)
-        self.clip_hud_edit.textChanged.connect(self._save_inspector_to_clip)
+        self.clip_dialogue_edit.textChanged.connect(self._schedule_inspector_save)
+        self.clip_hud_edit.textChanged.connect(self._schedule_inspector_save)
 
         right_layout.addWidget(clip_box)
 
@@ -481,7 +491,8 @@ class AutoEditPanel(QWidget):
         self.bgm_vol_slider.setValue(18)
         self.bgm_vol_lbl = QLabel("18%")
         self.bgm_vol_lbl.setFixedWidth(36)
-        self.bgm_vol_slider.valueChanged.connect(self._on_mastering_changed)
+        self.bgm_vol_slider.valueChanged.connect(self._on_bgm_slider_moved)
+        self.bgm_vol_slider.sliderReleased.connect(self._flush_bgm_slider)
         vol_row.addWidget(self.bgm_vol_slider, 1)
         vol_row.addWidget(self.bgm_vol_lbl)
         ml.addLayout(vol_row)
@@ -553,13 +564,64 @@ class AutoEditPanel(QWidget):
             self.voice_combo.setCurrentIndex(v_idx)
 
     def stop_workers(self) -> None:
+        self._inspector_save_timer.stop()
+        self._bgm_save_timer.stop()
         if self._tts_worker is not None and self._tts_worker.isRunning():
             self._tts_worker.cancel_event.set()
             self._tts_worker.wait(2000)
         if self._render_worker is not None and self._render_worker.isRunning():
             self._render_worker.cancel_event.set()
             self._render_worker.wait(2000)
+        for attr in ("_ai_worker", "_capcut_worker"):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.request_cancel()
+                        worker.wait(1500)
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
         self.stop_btn.setEnabled(False)
+
+    def _is_busy(self) -> bool:
+        if self._tts_worker is not None and self._tts_worker.isRunning():
+            return True
+        if self._render_worker is not None and self._render_worker.isRunning():
+            return True
+        for attr in ("_ai_worker", "_capcut_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.isRunning():
+                        return True
+                except RuntimeError:
+                    pass
+        return False
+
+    def on_external_project_updated(self, project_id: str) -> None:
+        """Refresh project list without disrupting active edits unless matching current episode."""
+        if self._is_busy():
+            return
+        cur_id = self._project.id if self._project else None
+        self._projects = list_projects()
+
+        self._loading_ui = True
+        self.project_combo.clear()
+        for p in self._projects:
+            self.project_combo.addItem(f"{p.title} ({len(p.shots)} cảnh)", p.id)
+        if cur_id:
+            idx = self.project_combo.findData(cur_id)
+            if idx >= 0:
+                self.project_combo.setCurrentIndex(idx)
+        self._loading_ui = False
+
+        if cur_id and cur_id == project_id:
+            self._flush_inspector_edits()
+            self._load_project_by_id(cur_id)
+        elif not cur_id and self._projects:
+            first_id = str(self.project_combo.currentData() or self._projects[0].id)
+            self._load_project_by_id(first_id)
 
     def refresh_projects(self, select_project_id: Optional[str] = None) -> None:
         """Reload project list from disk and select target project."""
@@ -617,6 +679,15 @@ class AutoEditPanel(QWidget):
         self._last_output_video = last_vid if (last_vid and Path(last_vid).is_file()) else ""
         self.play_out_btn.setEnabled(bool(self._last_output_video))
 
+    @staticmethod
+    def _res_label_for_dims(width: int, height: int) -> str:
+        max_dim = max(int(width or 0), int(height or 0))
+        if max_dim >= 3840:
+            return "4k"
+        if max_dim >= 1920:
+            return "1080p"
+        return "720p"
+
     def _merge_project_media_into_timeline(
         self, proj: DramaProject, tl: EditTimeline
     ) -> EditTimeline:
@@ -626,7 +697,7 @@ class AutoEditPanel(QWidget):
         fresh = build_timeline_from_project(
             proj,
             mode=tl.mode,
-            resolution="1080p" if max(tl.width, tl.height) >= 1920 else "720p",
+            resolution=self._res_label_for_dims(tl.width, tl.height),
             fps=tl.fps,
             audio_driven_pacing=tl.audio_driven_pacing,
             pad_seconds=tl.pad_seconds,
@@ -641,8 +712,17 @@ class AutoEditPanel(QWidget):
             if old and shot:
                 fc.transition = old.transition
                 fc.transition_duration = old.transition_duration
-                if fc.source_type == "keyframe" and old.ken_burns != "none":
+                if fc.source_type == "keyframe" and old.ken_burns in (
+                    "none",
+                    "zoom_in",
+                    "zoom_out",
+                    "pan_left",
+                    "pan_right",
+                ):
                     fc.ken_burns = old.ken_burns
+                fc.trim_start = old.trim_start
+                fc.trim_end = old.trim_end
+                fc.speed = old.speed
                 if not tl.audio_driven_pacing:
                     fc.duration = old.duration
                 elif fc.audio_duration <= 0:
@@ -658,7 +738,7 @@ class AutoEditPanel(QWidget):
         m_idx = self.mode_combo.findData(self._timeline.mode)
         if m_idx >= 0:
             self.mode_combo.setCurrentIndex(m_idx)
-        res_str = "1080p" if max(self._timeline.width, self._timeline.height) >= 1920 else "720p"
+        res_str = self._res_label_for_dims(self._timeline.width, self._timeline.height)
         self.res_combo.setCurrentText(res_str)
         f_idx = self.fps_combo.findData(self._timeline.fps)
         if f_idx >= 0:
@@ -711,6 +791,17 @@ class AutoEditPanel(QWidget):
         self._timeline.fps = fps
         self._timeline = self._merge_project_media_into_timeline(self._project, self._timeline)
         self._save_timeline_and_refresh()
+
+    def _on_bgm_slider_moved(self) -> None:
+        if self._loading_ui:
+            return
+        self.bgm_vol_lbl.setText(f"{self.bgm_vol_slider.value()}%")
+        self._bgm_save_timer.start()
+
+    def _flush_bgm_slider(self) -> None:
+        if self._bgm_save_timer.isActive():
+            self._bgm_save_timer.stop()
+        self._on_mastering_changed()
 
     def _on_mastering_changed(self) -> None:
         if self._loading_ui:
@@ -791,8 +882,8 @@ class AutoEditPanel(QWidget):
         self.clip_table.setCellWidget(row, 8, play_btn)
 
     def _play_audio_file(self, path: str) -> None:
-        if path and Path(path).is_file():
-            os.startfile(path)
+        if path:
+            open_path_safely(self, path, title="Không thể phát âm thanh")
 
     def _current_clip(self) -> Optional[TimelineClip]:
         row = self.clip_table.currentRow()
@@ -801,6 +892,7 @@ class AutoEditPanel(QWidget):
         return None
 
     def _on_clip_row_changed(self, row: int, _c: int, _pr: int, _pc: int) -> None:
+        self._flush_inspector_edits()
         if 0 <= row < len(self._timeline.clips):
             self._load_clip_into_inspector(self._timeline.clips[row])
         else:
@@ -828,7 +920,22 @@ class AutoEditPanel(QWidget):
         self.clip_hud_edit.setText(clip.hud_text)
         self._loading_inspector = False
 
+    def _schedule_inspector_save(self) -> None:
+        if self._loading_inspector:
+            return
+        self._inspector_save_timer.start()
+
+    def _flush_inspector_edits(self) -> None:
+        if self._inspector_save_timer.isActive():
+            self._inspector_save_timer.stop()
+            self._commit_inspector_to_clip()
+
     def _save_inspector_to_clip(self) -> None:
+        if self._loading_inspector:
+            return
+        self._commit_inspector_to_clip()
+
+    def _commit_inspector_to_clip(self) -> None:
         if self._loading_inspector:
             return
         clip = self._current_clip()
@@ -896,15 +1003,21 @@ class AutoEditPanel(QWidget):
         QMessageBox.information(self, "Đã áp dụng", "Đã cập nhật Timeline từ Edit Plan JSON.")
 
     def _set_busy(self, busy: bool) -> None:
-        for btn in (
+        for ctrl in (
+            self.project_combo,
+            self.reload_btn,
+            self.mode_combo,
+            self.res_combo,
+            self.fps_combo,
             self.tts_all_btn,
             self.regen_one_tts_btn,
+            self.sync_btn,
             self.ai_plan_btn,
             self.render_animatic_btn,
             self.render_final_btn,
             self.export_capcut_btn,
         ):
-            btn.setEnabled(not busy)
+            ctrl.setEnabled(not busy)
         self.stop_btn.setEnabled(busy)
 
     def _generate_all_tts(self) -> None:
@@ -993,7 +1106,7 @@ class AutoEditPanel(QWidget):
         self.progress_bar.setValue(0 if cancelled else 100)
 
     def _run_ai_edit_planner(self) -> None:
-        if self._ai_worker is not None and self._ai_worker.isRunning():
+        if self._is_busy():
             return
         if not self._timeline.clips:
             return
@@ -1001,17 +1114,20 @@ class AutoEditPanel(QWidget):
             QMessageBox.warning(self, "Chưa có API Key", "Vui lòng nhập Gemini API Key trong tab ⚙ Cài đặt.")
             return
 
+        self._flush_inspector_edits()
         self._set_busy(True)
         self.status_lbl.setText("AI Biên tập đang tối ưu nhịp cắt & chuyển cảnh...")
         self._append_log("Đang gửi Edit Plan JSON sang Gemini AI Biên tập...")
 
+        tl_copy = EditTimeline.from_dict(self._timeline.to_dict())
         planner = AIEditPlanner(self.config)
-        self._ai_worker = AsyncCallThread(planner.optimize_timeline, self._timeline, parent=self)
+        self._ai_worker = AsyncCallThread(planner.optimize_timeline, tl_copy, parent=self)
         self._ai_worker.finished_ok.connect(self._on_ai_plan_ok)
         self._ai_worker.finished_err.connect(self._on_ai_plan_err)
         self._ai_worker.start()
 
     def _on_ai_plan_ok(self, optimized: EditTimeline) -> None:
+        self._ai_worker = None
         self._set_busy(False)
         self._timeline = optimized
         self._save_timeline_and_refresh()
@@ -1024,19 +1140,21 @@ class AutoEditPanel(QWidget):
         )
 
     def _on_ai_plan_err(self, err: str) -> None:
+        self._ai_worker = None
         self._set_busy(False)
         self.status_lbl.setText("Lỗi AI Biên tập.")
         self._append_log(f"Lỗi AI Biên tập: {err}")
         QMessageBox.warning(self, "Lỗi AI Biên tập", err)
 
     def _start_render(self, render_mode: str) -> None:
-        if self._render_worker is not None and self._render_worker.isRunning():
+        if self._is_busy():
             return
         if not self._project:
             QMessageBox.information(self, "Chưa có dự án", "Hãy chọn một tập phim trước.")
             return
 
-        # Build timeline copy using requested render_mode while keeping edited timings/transitions
+        self._flush_inspector_edits()
+        self._flush_bgm_slider()
         self._timeline.mode = render_mode
         w, h = resolve_dimensions(self._project.aspect_ratio, self.res_combo.currentText())
         self._timeline.width = w
@@ -1064,9 +1182,10 @@ class AutoEditPanel(QWidget):
         self.status_lbl.setText("Đang khởi tạo FFmpeg Auto-Edit...")
         self._append_log(f"Bắt đầu dựng {suffix.upper()} -> {out_path}")
 
+        tl_copy = EditTimeline.from_dict(self._timeline.to_dict())
         self._render_worker = _RenderWorker(
             config=self.config,
-            timeline=self._timeline,
+            timeline=tl_copy,
             output_path=out_path,
             render_mode=render_mode,
             parent=self,
@@ -1098,14 +1217,18 @@ class AutoEditPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply == QMessageBox.Yes and Path(vid_path).is_file():
-                os.startfile(vid_path)
+                open_path_safely(self, vid_path, title="Không thể mở video")
         else:
             self.progress_bar.setValue(0)
             QMessageBox.warning(self, "Dựng phim thất bại", msg)
 
     def _export_capcut_draft(self) -> None:
+        if self._is_busy():
+            return
         if not self._project:
             return
+        self._flush_inspector_edits()
+        self._flush_bgm_slider()
         if not self._timeline.playable_clips():
             QMessageBox.warning(
                 self,
@@ -1146,36 +1269,57 @@ class AutoEditPanel(QWidget):
         if not target_parent:
             return
 
-        ok, msg, draft_dir = CapCutExportService().export_timeline(
-            self._timeline, target_parent_dir=target_parent, copy_media=True
+        self._set_busy(True)
+        self.status_lbl.setText("Đang xuất CapCut Draft...")
+        tl_copy = EditTimeline.from_dict(self._timeline.to_dict())
+
+        def do_export() -> tuple[bool, str, str]:
+            return CapCutExportService().export_timeline(
+                tl_copy, target_parent_dir=target_parent, copy_media=True
+            )
+
+        self._capcut_worker = AsyncCallThread(do_export, parent=self)
+        self._capcut_worker.finished_ok.connect(
+            lambda res: self._on_capcut_done(res[0], res[1], res[2])
         )
+        self._capcut_worker.finished_err.connect(
+            lambda err: self._on_capcut_done(False, err, "")
+        )
+        self._capcut_worker.start()
+
+    def _on_capcut_done(self, ok: bool, msg: str, draft_dir: str) -> None:
+        self._capcut_worker = None
+        self._set_busy(False)
         self._append_log(msg)
         if ok:
-            self._project.last_capcut_draft_path = draft_dir
-            save_project(self._project)
+            self.status_lbl.setText("Xuất CapCut Draft hoàn tất!")
+            if self._project:
+                self._project.last_capcut_draft_path = draft_dir
+                save_project(self._project)
             reply = QMessageBox.information(
                 self,
                 "Xuất CapCut Draft thành công",
                 f"{msg}\n\nMở thư mục Draft vừa tạo không?",
                 QMessageBox.Yes | QMessageBox.No,
             )
-            if reply == QMessageBox.Yes and Path(draft_dir).is_dir():
-                os.startfile(draft_dir)
+            if reply == QMessageBox.Yes and draft_dir and Path(draft_dir).is_dir():
+                open_path_safely(self, draft_dir, title="Không thể mở thư mục Draft")
         else:
+            self.status_lbl.setText("Xuất CapCut thất bại.")
             QMessageBox.warning(self, "Xuất CapCut thất bại", msg)
 
     def _open_last_video(self) -> None:
-        if self._last_output_video and Path(self._last_output_video).is_file():
-            os.startfile(self._last_output_video)
+        if self._last_output_video:
+            open_path_safely(self, self._last_output_video, title="Không thể mở video")
 
     def _open_exports_dir(self) -> None:
         if self._project:
             ex_dir = get_project_exports_dir(self._project.id)
             ex_dir.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(ex_dir))
+            open_path_safely(self, ex_dir, title="Không thể mở thư mục Export")
 
     def _open_project_folder(self) -> None:
         if self._project:
             pdir = get_project_dir(self._project.id)
             pdir.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(pdir))
+            open_path_safely(self, pdir, title="Không thể mở thư mục Dự án")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 
 from PySide6.QtCore import QPointF, Qt
@@ -83,7 +84,7 @@ def configure_logging() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     log_file = DATA_DIR / "app.log"
     handlers = [
-        logging.FileHandler(log_file, encoding="utf-8"),
+        RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
         logging.StreamHandler(sys.stdout),
     ]
     logging.basicConfig(

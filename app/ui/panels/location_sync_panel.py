@@ -255,7 +255,6 @@ class LocationSyncPanel(QWidget):
         self.ref_list = QListWidget()
         self.ref_list.setIconSize(QSize(144, 81))
         self.ref_list.setSpacing(6)
-        self.ref_list.itemClicked.connect(self._preview_ref_item)
         self.ref_list.itemDoubleClicked.connect(self._preview_ref_item)
         scroll.setWidget(self.ref_list)
         layout.addWidget(scroll, 1)
@@ -280,7 +279,6 @@ class LocationSyncPanel(QWidget):
         if self._current_profile_id:
             for idx, prof in enumerate(self.profiles):
                 if prof.id == self._current_profile_id:
-                    self.profile_list.setCurrentRow(idx)
                     self._on_profile_selected(idx)
                     break
 
@@ -288,19 +286,30 @@ class LocationSyncPanel(QWidget):
         if self._sheet_worker is not None and self._sheet_worker.isRunning():
             self._sheet_worker.cancel_event.set()
             self._sheet_worker.wait(2000)
-            self.stop_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+
+    def _set_profile_nav_enabled(self, enabled: bool) -> None:
+        self.profile_list.setEnabled(enabled)
+        self.new_btn.setEnabled(enabled)
+        self.del_btn.setEnabled(enabled)
 
     def _refresh_profile_list(self) -> None:
         self.profile_list.blockSignals(True)
         self.profile_list.clear()
-        for prof in self.profiles:
+        sel_idx = -1
+        for idx, prof in enumerate(self.profiles):
             item = QListWidgetItem(f"{prof.name} ({len(prof.image_paths)} ảnh)")
             item.setData(Qt.UserRole, prof.id)
             self.profile_list.addItem(item)
+            if self._current_profile_id and prof.id == self._current_profile_id:
+                sel_idx = idx
+        if sel_idx >= 0:
+            self.profile_list.setCurrentRow(sel_idx)
+        elif self.profiles and self._current_profile_id is None:
+            self.profile_list.setCurrentRow(0)
         self.profile_list.blockSignals(False)
 
         if self.profiles and self._current_profile_id is None:
-            self.profile_list.setCurrentRow(0)
             self._on_profile_selected(0)
 
     def _on_profile_selected(self, row: int) -> None:
@@ -346,7 +355,7 @@ class LocationSyncPanel(QWidget):
     def _add_ref_item(self, path: str) -> None:
         item = QListWidgetItem(Path(path).name)
         item.setData(Qt.UserRole, path)
-        item.setToolTip(f"{path}\n(Bấm vào ảnh để xem lớn & phóng to)")
+        item.setToolTip(f"{path}\n(Nhấp đúp vào ảnh để xem lớn & phóng to)")
         pix = QPixmap(path)
         if not pix.isNull():
             item.setIcon(QIcon(pix.scaled(144, 81, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
@@ -399,10 +408,20 @@ class LocationSyncPanel(QWidget):
         for item in self.ref_list.selectedItems():
             self.ref_list.takeItem(self.ref_list.row(item))
 
-    def _save_profile_silent(self) -> Optional[LocationProfile]:
+    def _save_profile_silent(self, warn_duplicate: bool = False) -> Optional[LocationProfile]:
         name = self.name_edit.text().strip()
         if not name:
             return None
+        norm_name = name.casefold()
+        for existing in self.profiles:
+            if existing.id != self._current_profile_id and existing.name.strip().casefold() == norm_name:
+                if warn_duplicate:
+                    QMessageBox.warning(
+                        self,
+                        "Trùng tên bối cảnh",
+                        f"Đã có hồ sơ bối cảnh mang tên '{existing.name}'. Vui lòng chọn tên khác.",
+                    )
+                return None
         time_of_day = self.time_combo.currentText().strip()
         style_id = str(self.style_combo.currentData() or "donghua_3d")
         desc = self.desc_edit.toPlainText().strip()
@@ -443,7 +462,7 @@ class LocationSyncPanel(QWidget):
         if not self.name_edit.text().strip():
             QMessageBox.warning(self, "Thiếu tên", "Vui lòng nhập tên bối cảnh.")
             return
-        prof = self._save_profile_silent()
+        prof = self._save_profile_silent(warn_duplicate=True)
         if prof is not None:
             QMessageBox.information(self, "Đã lưu", f"Đã lưu hồ sơ bối cảnh '{prof.name}'.")
 
@@ -466,8 +485,10 @@ class LocationSyncPanel(QWidget):
             )
             return
 
-        prof = self._save_profile_silent()
-        lid = prof.id if prof else uuid.uuid4().hex[:8]
+        prof = self._save_profile_silent(warn_duplicate=True)
+        if prof is None:
+            return
+        lid = prof.id
         style_id = str(self.style_combo.currentData() or "donghua_3d")
         base_image = (
             str(self.ref_list.item(0).data(Qt.UserRole))
@@ -479,6 +500,7 @@ class LocationSyncPanel(QWidget):
         self.gen_views_btn.setEnabled(False)
         self.gen_views_btn.setText("⏳ Đang vẽ bối cảnh...")
         self.stop_btn.setEnabled(True)
+        self._set_profile_nav_enabled(False)
 
         self._sheet_worker = _LocationSheetWorker(
             config=self.config,
@@ -501,28 +523,35 @@ class LocationSyncPanel(QWidget):
         self.gen_views_btn.setEnabled(True)
         self.gen_views_btn.setText("✨ Vẽ 2 góc Bối cảnh chuẩn (AI)")
         self.stop_btn.setEnabled(False)
+        self._set_profile_nav_enabled(True)
 
-        existing = {
-            str(self.ref_list.item(i).data(Qt.UserRole))
-            for i in range(self.ref_list.count())
-        }
+        target_prof = next((p for p in self.profiles if p.id == location_id), None)
+        if target_prof is None:
+            return
+
+        existing_paths = list(target_prof.image_paths)
         for p in paths:
-            if p not in existing and Path(p).is_file():
-                if self.ref_list.count() >= 4:
+            if p not in existing_paths and Path(p).is_file():
+                if len(existing_paths) >= 4:
                     break
+                existing_paths.append(p)
+        target_prof.image_paths = existing_paths
+        save_locations(self.profiles)
+        self._refresh_profile_list()
+        if self._current_profile_id == location_id:
+            self.ref_list.clear()
+            for p in target_prof.image_paths:
                 self._add_ref_item(p)
-                existing.add(p)
-
-        self._current_profile_id = location_id
-        self._save_profile_silent()
+        self.locations_updated.emit()
         QMessageBox.information(
             self,
             "Hoàn tất Bối cảnh",
-            f"Đã tạo xong {len(paths)} góc bối cảnh đồng bộ và tự động lưu hồ sơ!",
+            f"Đã tạo xong {len(paths)} góc bối cảnh đồng bộ cho '{target_prof.name}' và tự động lưu hồ sơ!",
         )
 
     def _on_views_err(self, err: str) -> None:
         self.gen_views_btn.setEnabled(True)
         self.gen_views_btn.setText("✨ Vẽ 2 góc Bối cảnh chuẩn (AI)")
         self.stop_btn.setEnabled(False)
+        self._set_profile_nav_enabled(True)
         QMessageBox.warning(self, "Lỗi vẽ Bối cảnh", err)

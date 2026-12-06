@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig
+from app.config import AppConfig, get_effective_api_key
 from app.models import VideoMode, VideoTask
 from app.ui.widgets.image_drop_box import ImageDropBox
 from app.ui.widgets.video_options_bar import VideoOptionsBar
@@ -200,6 +200,7 @@ class StartEndPanel(QWidget):
 
     def _submit(self, auto_start: bool) -> None:
         pairs = list(self._staged_pairs)
+        used_staged = bool(pairs)
         if not pairs:
             s = self.start_box.get_image()
             e = self.end_box.get_image()
@@ -216,15 +217,19 @@ class StartEndPanel(QWidget):
             )
             pairs = [(s, e, prompt)]
         else:
-            # Read potentially edited prompt text from table cells
             updated_pairs: list[tuple[str, str, str]] = []
             for row, (s, e, fallback_prompt) in enumerate(pairs):
+                if not Path(s).is_file() or not Path(e).is_file():
+                    QMessageBox.warning(
+                        self,
+                        "Thiếu file ảnh",
+                        f"Cặp khung hình dòng {row + 1} có file ảnh không còn tồn tại.",
+                    )
+                    return
                 item = self.staged_table.item(row, 2)
                 prompt_text = (item.text().strip() if item else "") or fallback_prompt
                 updated_pairs.append((s, e, prompt_text))
             pairs = updated_pairs
-            self._staged_pairs.clear()
-            self.staged_table.setRowCount(0)
 
         opts = self.options_bar.get_values()
         tasks = [
@@ -242,4 +247,8 @@ class StartEndPanel(QWidget):
             )
             for s, e, p in pairs
         ]
+        can_accept = (not auto_start) or bool(get_effective_api_key(self.config))
         self.enqueue_requested.emit(tasks, auto_start)
+        if used_staged and can_accept:
+            self._staged_pairs.clear()
+            self.staged_table.setRowCount(0)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import mimetypes
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -50,6 +51,7 @@ class GeminiImageProvider(ImageProvider):
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self._models_cache: dict[str, tuple[float, list[str]]] = {}
 
     def _create_client(self) -> genai.Client:
         api_key = get_effective_api_key(self.config)
@@ -66,8 +68,13 @@ class GeminiImageProvider(ImageProvider):
             ),
         )
 
-    def list_image_models(self) -> list[str]:
-        """List available image-capable Gemini/Imagen models."""
+    def list_image_models(self, force_refresh: bool = False) -> list[str]:
+        """List available image-capable Gemini/Imagen models (cached 10 minutes per API key)."""
+        api_key = get_effective_api_key(self.config)
+        now_ts = time.monotonic()
+        cached = self._models_cache.get(api_key)
+        if not force_refresh and cached and (now_ts - cached[0]) < 600.0:
+            return list(cached[1])
         try:
             client = self._create_client()
             found: list[str] = []
@@ -80,7 +87,8 @@ class GeminiImageProvider(ImageProvider):
             for fallback in DEFAULT_IMAGE_MODELS:
                 if fallback not in found:
                     found.append(fallback)
-            return found
+            self._models_cache[api_key] = (now_ts, found)
+            return list(found)
         except Exception as exc:
             logger.warning("Failed to list image models: %s", exc)
             return list(DEFAULT_IMAGE_MODELS)
@@ -92,92 +100,111 @@ class GeminiImageProvider(ImageProvider):
         aspect_ratio: str = "16:9",
         reference_images: Optional[list[str]] = None,
         negative_prompt: str = "",
+        seed: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> str:
-        """Generate a single image with optional character reference images."""
+        """Generate a single image with optional character reference images and model fallback."""
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Đã hủy vẽ ảnh.")
+
         client = self._create_client()
-        model_name = (self.config.image_model or DEFAULT_IMAGE_MODELS[0]).strip()
+        configured = (self.config.image_model or DEFAULT_IMAGE_MODELS[0]).strip()
+        candidates = [configured] + [m for m in DEFAULT_IMAGE_MODELS if m != configured]
         ratio = aspect_ratio if aspect_ratio in ("16:9", "9:16", "1:1", "3:4", "4:3") else "16:9"
 
         full_prompt = prompt.strip()
         if negative_prompt.strip():
             full_prompt += f"\nAvoid: {negative_prompt.strip()}"
 
-        try:
-            if model_name.startswith("imagen-"):
-                response = client.models.generate_images(
+        valid_refs: list[Path] = []
+        for ref in (reference_images or [])[:6]:
+            if not ref:
+                continue
+            p = Path(ref)
+            if p.is_file():
+                valid_refs.append(p)
+        cached_ref_bytes = [
+            (ref_path.read_bytes(), _detect_mime_type(ref_path)) for ref_path in valid_refs
+        ]
+
+        last_exc: Optional[Exception] = None
+        for model_name in candidates:
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy vẽ ảnh.")
+            if on_progress:
+                on_progress(f"Đang vẽ ảnh ({model_name})...")
+            try:
+                if model_name.startswith("imagen-"):
+                    response = client.models.generate_images(
+                        model=model_name,
+                        prompt=full_prompt,
+                        config=types.GenerateImagesConfig(
+                            number_of_images=1,
+                            output_mime_type="image/png",
+                            aspect_ratio=ratio,
+                        ),
+                    )
+                    images = getattr(response, "generated_images", None) or []
+                    if not images:
+                        raise RuntimeError("Imagen không trả về ảnh nào.")
+                    raw_bytes = images[0].image.image_bytes
+                    return _save_png_bytes(raw_bytes, output_path)
+
+                parts: list[Any] = []
+                if cached_ref_bytes:
+                    for raw_ref, mime_ref in cached_ref_bytes:
+                        parts.append(types.Part.from_bytes(data=raw_ref, mime_type=mime_ref))
+                    parts.append(
+                        "Strictly preserve the exact face, hair, eye color, outfit, accessories of the character(s) "
+                        "AND the consistent architectural/background setting shown in the reference image(s). "
+                        "Do not render any text or watermark.\n\n"
+                        f"Scene description: {full_prompt}"
+                    )
+                else:
+                    parts.append(
+                        f"Generate a clean cinematic illustration with NO embedded text or watermarks.\n\n{full_prompt}"
+                    )
+
+                response = client.models.generate_content(
                     model=model_name,
-                    prompt=full_prompt,
-                    config=types.GenerateImagesConfig(
-                        number_of_images=1,
-                        output_mime_type="image/png",
-                        aspect_ratio=ratio,
+                    contents=parts,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE", "TEXT"],
+                        image_config=types.ImageConfig(aspect_ratio=ratio),
                     ),
                 )
-                images = getattr(response, "generated_images", None) or []
-                if not images:
-                    raise RuntimeError("Imagen không trả về ảnh nào.")
-                raw_bytes = images[0].image.image_bytes
-                return _save_png_bytes(raw_bytes, output_path)
-
-            parts: list[Any] = []
-            valid_refs: list[Path] = []
-            for ref in (reference_images or [])[:6]:
-                if not ref:
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc)
+                if any(tok in err_str for tok in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "503")):
+                    logger.warning("Gemini Image model '%s' failed (%s); trying next.", model_name, err_str[:120])
                     continue
-                p = Path(ref)
-                if p.is_file():
-                    valid_refs.append(p)
+                raise
 
-            if valid_refs:
-                for ref_path in valid_refs:
-                    parts.append(
-                        types.Part.from_bytes(
-                            data=ref_path.read_bytes(),
-                            mime_type=_detect_mime_type(ref_path),
-                        )
-                    )
-                parts.append(
-                    "Strictly preserve the exact face, hair, eye color, outfit, accessories of the character(s) "
-                    "AND the consistent architectural/background setting shown in the reference image(s). "
-                    "Do not render any text or watermark.\n\n"
-                    f"Scene description: {full_prompt}"
-                )
-            else:
-                parts.append(
-                    f"Generate a clean cinematic illustration with NO embedded text or watermarks.\n\n{full_prompt}"
-                )
+            candidates_out = getattr(response, "candidates", None) or []
+            for cand in candidates_out:
+                content = getattr(cand, "content", None)
+                cand_parts = getattr(content, "parts", None) or []
+                for part in cand_parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        return _save_png_bytes(bytes(inline.data), output_path)
 
-            response = client.models.generate_content(
-                model=model_name,
-                contents=parts,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE", "TEXT"],
-                    image_config=types.ImageConfig(aspect_ratio=ratio),
-                ),
+            text_fallback = (getattr(response, "text", None) or "").strip()
+            last_exc = RuntimeError(
+                f"Model '{model_name}' không trả về dữ liệu ảnh."
+                + (f" Phản hồi: {text_fallback[:200]}" if text_fallback else "")
             )
-        except Exception as exc:
-            err_str = str(exc)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                raise RuntimeError(
-                    f"API Key hiện tại đã hết hạn mức / chưa bật Billing (429 RESOURCE_EXHAUSTED) cho model '{model_name}'. "
-                    "Vui lòng bật Billing tại https://aistudio.google.com/apikey hoặc đổi API Key khác."
-                ) from exc
-            raise
 
-        candidates = getattr(response, "candidates", None) or []
-        for cand in candidates:
-            content = getattr(cand, "content", None)
-            cand_parts = getattr(content, "parts", None) or []
-            for part in cand_parts:
-                inline = getattr(part, "inline_data", None)
-                if inline and getattr(inline, "data", None):
-                    return _save_png_bytes(bytes(inline.data), output_path)
-
-        text_fallback = (getattr(response, "text", None) or "").strip()
-        raise RuntimeError(
-            f"Model '{model_name}' không trả về dữ liệu ảnh."
-            + (f" Phản hồi: {text_fallback[:200]}" if text_fallback else "")
-        )
+        assert last_exc is not None
+        err_str = str(last_exc)
+        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+            raise RuntimeError(
+                f"API Key hiện tại đã hết hạn mức / chưa bật Billing (429 RESOURCE_EXHAUSTED) cho model '{candidates[-1]}'. "
+                "Vui lòng bật Billing tại https://aistudio.google.com/apikey hoặc đổi API Key khác."
+            ) from last_exc
+        raise last_exc
 
     def generate_character_views(
         self,

@@ -102,6 +102,12 @@ class ComfyUIImageProvider(ImageProvider):
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._client_id = uuid.uuid4().hex
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "GeminiVideoStudio/1.0"})
+        self._ckpt_cache: dict[str, tuple[float, list[str]]] = {}
+        self._ipa_cache: dict[str, tuple[float, bool]] = {}
+        self._upload_cache: dict[tuple[str, str, int, int], str] = {}
+        self._cache_ttl_sec: float = 60.0
 
     @property
     def base_url(self) -> str:
@@ -111,10 +117,21 @@ class ComfyUIImageProvider(ImageProvider):
     def _headers(self) -> dict[str, str]:
         return {"User-Agent": "GeminiVideoStudio/1.0"}
 
-    def list_checkpoints(self, timeout: int = 10) -> list[str]:
-        """Fetch available checkpoint filenames from ComfyUI /object_info."""
-        url = f"{self.base_url}/object_info/CheckpointLoaderSimple"
-        resp = requests.get(url, headers=self._headers(), timeout=timeout)
+    def invalidate_cache(self) -> None:
+        """Clear cached checkpoint/node probes for this provider."""
+        self._ckpt_cache.clear()
+        self._ipa_cache.clear()
+
+    def list_checkpoints(self, timeout: int = 10, force_refresh: bool = False) -> list[str]:
+        """Fetch available checkpoint filenames from ComfyUI /object_info (short TTL cached)."""
+        base = self.base_url
+        cached = self._ckpt_cache.get(base)
+        now_ts = time.monotonic()
+        if not force_refresh and cached and (now_ts - cached[0]) < self._cache_ttl_sec:
+            return list(cached[1])
+
+        url = f"{base}/object_info/CheckpointLoaderSimple"
+        resp = self._session.get(url, timeout=timeout)
         if resp.status_code != 200:
             raise RuntimeError(
                 f"ComfyUI trả về HTTP {resp.status_code} khi lấy danh sách checkpoint."
@@ -126,24 +143,35 @@ class ComfyUIImageProvider(ImageProvider):
         ckpt_field = (
             node.get("input", {}).get("required", {}).get("ckpt_name", [])
         )
-        if isinstance(ckpt_field, list) and ckpt_field and isinstance(ckpt_field[0], list):
-            return [str(x) for x in ckpt_field[0] if str(x).strip()]
-        return []
+        result = (
+            [str(x) for x in ckpt_field[0] if str(x).strip()]
+            if isinstance(ckpt_field, list) and ckpt_field and isinstance(ckpt_field[0], list)
+            else []
+        )
+        self._ckpt_cache[base] = (now_ts, result)
+        return list(result)
 
-    def has_ipadapter(self, timeout: int = 10) -> bool:
+    def has_ipadapter(self, timeout: int = 10, force_refresh: bool = False) -> bool:
         """Return True if ComfyUI_IPAdapter_plus nodes are registered on the server."""
+        base = self.base_url
+        cached = self._ipa_cache.get(base)
+        now_ts = time.monotonic()
+        if not force_refresh and cached and (now_ts - cached[0]) < self._cache_ttl_sec:
+            return cached[1]
         try:
-            for node_name in ("IPAdapterUnifiedLoader", "IPAdapterAdvanced"):
-                resp = requests.get(
-                    f"{self.base_url}/object_info/{node_name}",
-                    headers=self._headers(),
+            for node_name in ("IPAdapterUnifiedLoader", "IPAdapterAdvanced", "PrepImageForClipVision"):
+                resp = self._session.get(
+                    f"{base}/object_info/{node_name}",
                     timeout=timeout,
                 )
                 if resp.status_code != 200:
+                    self._ipa_cache[base] = (now_ts, False)
                     return False
                 payload = resp.json()
                 if not isinstance(payload, dict) or node_name not in payload:
+                    self._ipa_cache[base] = (now_ts, False)
                     return False
+            self._ipa_cache[base] = (now_ts, True)
             return True
         except Exception:
             return False
@@ -154,6 +182,11 @@ class ComfyUIImageProvider(ImageProvider):
         if configured:
             if not checkpoints or configured in checkpoints:
                 return configured
+            logger.warning(
+                "Configured checkpoint '%s' not found on %s; falling back to available model.",
+                configured,
+                self.base_url,
+            )
         if not checkpoints:
             return ""
         for ckpt in checkpoints:
@@ -165,8 +198,9 @@ class ComfyUIImageProvider(ImageProvider):
     def test_connection(self) -> tuple[bool, str]:
         """Check ComfyUI reachability, GPU VRAM, checkpoints, and IP-Adapter support."""
         base = self.base_url
+        self.invalidate_cache()
         try:
-            stats_resp = requests.get(f"{base}/system_stats", headers=self._headers(), timeout=10)
+            stats_resp = self._session.get(f"{base}/system_stats", timeout=10)
             if stats_resp.status_code != 200:
                 return False, (
                     f"Không kết nối được ComfyUI tại {base} (HTTP {stats_resp.status_code})."
@@ -193,12 +227,12 @@ class ComfyUIImageProvider(ImageProvider):
                 gpu_line = str(dev_name)
 
         try:
-            checkpoints = self.list_checkpoints(timeout=10)
+            checkpoints = self.list_checkpoints(timeout=10, force_refresh=True)
         except Exception as exc:
             return False, f"Kết nối tới {base} thành công nhưng lỗi đọc checkpoint: {exc}"
 
         selected = self.pick_checkpoint(checkpoints)
-        ipa_ready = self.has_ipadapter(timeout=10)
+        ipa_ready = self.has_ipadapter(timeout=10, force_refresh=True)
         ipa_text = (
             "✅ Đã cài IP-Adapter (giữ đồng bộ nhân vật từ ảnh tham chiếu)"
             if ipa_ready
@@ -220,16 +254,22 @@ class ComfyUIImageProvider(ImageProvider):
         )
 
     def _upload_reference_image(self, image_path: Path) -> str:
-        """Upload a local reference image to ComfyUI input/ and return server filename."""
+        """Upload a local reference image to ComfyUI input/ (cached by mtime+size)."""
+        resolved = image_path.resolve()
+        st = resolved.stat()
+        cache_key = (self.base_url, str(resolved), st.st_mtime_ns, st.st_size)
+        cached_name = self._upload_cache.get(cache_key)
+        if cached_name:
+            return cached_name
+
         unique_name = f"ref_{uuid.uuid4().hex[:10]}.png"
         buf = BytesIO()
-        with Image.open(image_path) as img:
+        with Image.open(resolved) as img:
             img.convert("RGB").save(buf, format="PNG")
         buf.seek(0)
 
-        resp = requests.post(
+        resp = self._session.post(
             f"{self.base_url}/upload/image",
-            headers=self._headers(),
             files={"image": (unique_name, buf.getvalue(), "image/png")},
             data={"overwrite": "true"},
             timeout=30,
@@ -242,7 +282,9 @@ class ComfyUIImageProvider(ImageProvider):
         payload = resp.json()
         name = str(payload.get("name") or unique_name)
         subfolder = str(payload.get("subfolder") or "").strip("/")
-        return f"{subfolder}/{name}" if subfolder else name
+        remote_ref = f"{subfolder}/{name}" if subfolder else name
+        self._upload_cache[cache_key] = remote_ref
+        return remote_ref
 
     @staticmethod
     def build_workflow(
@@ -256,6 +298,7 @@ class ComfyUIImageProvider(ImageProvider):
         cfg: float,
         ref_image_name: Optional[str] = None,
         ipadapter_weight: float = 0.50,
+        start_at: float = 0.20,
     ) -> dict[str, Any]:
         """Build a clean ComfyUI API prompt graph (with optional IP-Adapter Plus)."""
         workflow: dict[str, Any] = {
@@ -288,7 +331,7 @@ class ComfyUIImageProvider(ImageProvider):
                 "inputs": {
                     "image": ["10", 0],
                     "interpolation": "LANCZOS",
-                    "crop_position": "center",
+                    "crop_position": "pad",
                     "sharpening": 0.0,
                 },
             }
@@ -305,7 +348,7 @@ class ComfyUIImageProvider(ImageProvider):
                     "weight": float(ipadapter_weight),
                     "weight_type": "ease in-out",
                     "combine_embeds": "concat",
-                    "start_at": 0.0,
+                    "start_at": max(0.0, min(0.5, float(start_at))),
                     "end_at": 0.75,
                     "embeds_scaling": "K+V w/ C penalty",
                 },
@@ -347,7 +390,7 @@ class ComfyUIImageProvider(ImageProvider):
 
     def _interrupt_best_effort(self) -> None:
         try:
-            requests.post(f"{self.base_url}/interrupt", headers=self._headers(), timeout=5)
+            self._session.post(f"{self.base_url}/interrupt", timeout=5)
         except Exception:
             pass
 
@@ -359,9 +402,8 @@ class ComfyUIImageProvider(ImageProvider):
         on_progress: Optional[Callable[[str], None]] = None,
         timeout_sec: float = 300.0,
     ) -> str:
-        queue_resp = requests.post(
+        queue_resp = self._session.post(
             f"{self.base_url}/prompt",
-            headers=self._headers(),
             json={"prompt": workflow, "client_id": self._client_id},
             timeout=30,
         )
@@ -382,6 +424,7 @@ class ComfyUIImageProvider(ImageProvider):
         deadline = time.monotonic() + timeout_sec
         start_ts = time.monotonic()
         last_sec = -1
+        consecutive_poll_errs = 0
 
         while time.monotonic() < deadline:
             if cancel_event and cancel_event.is_set():
@@ -393,11 +436,22 @@ class ComfyUIImageProvider(ImageProvider):
                 on_progress(f"ComfyUI đang vẽ ({elapsed}s)...")
                 last_sec = elapsed
 
-            hist_resp = requests.get(
-                f"{self.base_url}/history/{prompt_id}",
-                headers=self._headers(),
-                timeout=15,
-            )
+            try:
+                hist_resp = self._session.get(
+                    f"{self.base_url}/history/{prompt_id}",
+                    timeout=15,
+                )
+                consecutive_poll_errs = 0
+            except requests.exceptions.RequestException as exc:
+                consecutive_poll_errs += 1
+                logger.warning(
+                    "Transient ComfyUI poll error (%d/5): %s", consecutive_poll_errs, exc
+                )
+                if consecutive_poll_errs >= 5:
+                    raise RuntimeError(f"Mất kết nối tới ComfyUI khi đang vẽ: {exc}") from exc
+                time.sleep(1.5)
+                continue
+
             if hist_resp.status_code == 200:
                 hist_json = hist_resp.json()
                 entry = hist_json.get(prompt_id) if isinstance(hist_json, dict) else None
@@ -416,9 +470,8 @@ class ComfyUIImageProvider(ImageProvider):
                         images = node_out.get("images")
                         if isinstance(images, list) and images:
                             img_info = images[0]
-                            view_resp = requests.get(
+                            view_resp = self._session.get(
                                 f"{self.base_url}/view",
-                                headers=self._headers(),
                                 params={
                                     "filename": img_info.get("filename", ""),
                                     "subfolder": img_info.get("subfolder", ""),
@@ -434,6 +487,9 @@ class ComfyUIImageProvider(ImageProvider):
                             with Image.open(BytesIO(view_resp.content)) as pil_img:
                                 pil_img.convert("RGB").save(output_path, format="PNG")
                             return str(output_path)
+
+                    if status.get("completed"):
+                        raise RuntimeError("ComfyUI hoàn tất nhưng không tạo được ảnh đầu ra.")
 
             time.sleep(1.0)
 
@@ -451,6 +507,7 @@ class ComfyUIImageProvider(ImageProvider):
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str], None]] = None,
         ipadapter_weight_override: Optional[float] = None,
+        ipadapter_start_at: float = 0.20,
     ) -> str:
         positive_prompt = _enhance_positive_prompt(prompt)
         if not positive_prompt:
@@ -508,6 +565,7 @@ class ComfyUIImageProvider(ImageProvider):
             cfg=cfg,
             ref_image_name=ref_image_name,
             ipadapter_weight=ipa_weight,
+            start_at=ipadapter_start_at,
         )
 
         try:
@@ -557,7 +615,7 @@ class ComfyUIImageProvider(ImageProvider):
         preset = get_style_preset(style_preset_id)
         output_dir.mkdir(parents=True, exist_ok=True)
         char_desc = (description or character_name).strip()
-        base_seed = _stable_seed(f"comfy_char:{character_name}:{char_desc}")
+        base_seed = _stable_seed(f"comfy_char:{character_name}:{char_desc}:{style_preset_id}")
 
         view_specs = [
             (

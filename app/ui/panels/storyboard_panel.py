@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import random
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSize, QThread, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap, QResizeEvent
+from PySide6.QtCore import QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QIcon, QImageReader, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -95,6 +97,7 @@ class _BatchKeyframeWorker(QThread):
         aspect_ratio: str,
         profiles: list[CharacterProfile],
         locations: Optional[list[LocationProfile]] = None,
+        force_random_seed: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -105,19 +108,33 @@ class _BatchKeyframeWorker(QThread):
         self._aspect_ratio = aspect_ratio
         self._profiles = profiles
         self._locations = locations or []
+        self._force_random_seed = force_random_seed
         self.cancel_event = threading.Event()
 
     def _resolve_refs_for_shot(self, shot: StoryboardShot) -> tuple[list[str], str, str]:
-        char_refs: list[str] = []
+        per_char_refs: list[list[str]] = []
         extra_descs: list[str] = []
         wanted = {c.strip().lower() for c in shot.characters if c.strip()}
         for prof in self._profiles:
             if prof.name.strip().lower() in wanted:
                 if prof.description.strip():
                     extra_descs.append(f"{prof.name}: {prof.description.strip()}")
-                for p in prof.image_paths:
-                    if p and Path(p).is_file() and p not in char_refs:
+                imgs = [p for p in prof.image_paths if p and Path(p).is_file()]
+                if imgs:
+                    per_char_refs.append(imgs)
+
+        char_refs: list[str] = []
+        max_rounds = max((len(imgs) for imgs in per_char_refs), default=0)
+        for r_idx in range(max_rounds):
+            for imgs in per_char_refs:
+                if r_idx < len(imgs):
+                    p = imgs[r_idx]
+                    if p not in char_refs:
                         char_refs.append(p)
+                if len(char_refs) >= 4:
+                    break
+            if len(char_refs) >= 4:
+                break
 
         loc_refs: list[str] = []
         loc_desc = ""
@@ -166,16 +183,17 @@ class _BatchKeyframeWorker(QThread):
                     "aspect_ratio": self._aspect_ratio,
                     "reference_images": refs,
                     "negative_prompt": preset.negative_prompt,
-                }
-                if hasattr(provider, "generate_image") and not type(provider).__name__.startswith("Gemini"):
-                    gen_kwargs["cancel_event"] = self.cancel_event
-                    gen_kwargs["on_progress"] = lambda msg, idx=i, tot=total: self.progress_changed.emit(
+                    "cancel_event": self.cancel_event,
+                    "on_progress": lambda msg, idx=i, tot=total: self.progress_changed.emit(
                         idx, tot, msg
-                    )
+                    ),
+                }
+                if self._force_random_seed:
+                    gen_kwargs["seed"] = random.randint(1, 2**31 - 1)
                 saved = provider.generate_image(**gen_kwargs)
                 self.shot_done.emit(shot.id, saved)
             except Exception as exc:
-                self.shot_error.emit(shot.id, str(exc))
+                self.shot_error.emit(shot.id, str(exc) or exc.__class__.__name__)
 
         self.batch_finished.emit(self.cancel_event.is_set())
 
@@ -210,7 +228,15 @@ class StoryboardPanel(QWidget):
         self._loading_inspector = False
         self._loading_project_ui = False
         self._script_worker: Optional[AsyncCallThread] = None
+        self._script_target_project_id: str = ""
         self._kf_worker: Optional[_BatchKeyframeWorker] = None
+        self._kf_target_project_id: str = ""
+        self._kf_batch_errors: list[str] = []
+        self._thumb_icon_cache: dict[tuple[str, int], QIcon] = {}
+        self._inspector_save_timer = QTimer(self)
+        self._inspector_save_timer.setSingleShot(True)
+        self._inspector_save_timer.setInterval(350)
+        self._inspector_save_timer.timeout.connect(self._commit_inspector_to_shot)
         self._preview_pixmap: Optional[QPixmap] = None
         self._last_preview_ts: float = 0.0
 
@@ -465,7 +491,6 @@ class StoryboardPanel(QWidget):
         self.shot_table.setSelectionMode(QTableWidget.SingleSelection)
         self.shot_table.setShowGrid(False)
         self.shot_table.currentCellChanged.connect(self._on_shot_row_changed)
-        self.shot_table.cellClicked.connect(self._on_shot_cell_clicked)
         self.shot_table.cellDoubleClicked.connect(self._on_shot_cell_clicked)
         splitter.addWidget(self.shot_table)
 
@@ -623,9 +648,33 @@ class StoryboardPanel(QWidget):
 
     def stop_workers(self) -> None:
         """Cancel any active batch keyframe or script generation threads."""
+        self._inspector_save_timer.stop()
         if self._kf_worker is not None and self._kf_worker.isRunning():
             self._kf_worker.cancel_event.set()
             self._kf_worker.wait(2000)
+        if self._script_worker is not None:
+            try:
+                if self._script_worker.isRunning():
+                    self._script_worker.request_cancel()
+                    self._script_worker.wait(1500)
+            except RuntimeError:
+                pass
+            self._script_worker = None
+
+    def _is_busy(self) -> bool:
+        kf_running = bool(self._kf_worker is not None and self._kf_worker.isRunning())
+        script_running = False
+        if self._script_worker is not None:
+            try:
+                script_running = self._script_worker.isRunning()
+            except RuntimeError:
+                script_running = False
+        return kf_running or script_running
+
+    def _set_project_controls_enabled(self, enabled: bool) -> None:
+        self.project_combo.setEnabled(enabled)
+        self.new_proj_btn.setEnabled(enabled)
+        self.del_proj_btn.setEnabled(enabled)
 
     def refresh_character_hints(self) -> None:
         """Update helper label showing currently saved character profiles."""
@@ -708,6 +757,8 @@ class StoryboardPanel(QWidget):
     def _on_project_combo_changed(self, idx: int) -> None:
         if self._loading_project_ui or idx < 0:
             return
+        if self._is_busy():
+            return
         pid = str(self.project_combo.itemData(idx) or "")
         for p in self._projects:
             if p.id == pid:
@@ -716,6 +767,9 @@ class StoryboardPanel(QWidget):
                 break
 
     def _create_new_project(self) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, "Đang xử lý", "Vui lòng đợi tác vụ đang chạy hoàn tất hoặc bấm Dừng.")
+            return
         new_num = len(self._projects) + 1
         proj = DramaProject(
             title=f"Tập {new_num} — Chưa đặt tên",
@@ -731,12 +785,16 @@ class StoryboardPanel(QWidget):
         self.tabs.setCurrentIndex(0)
 
     def _save_current_project_clicked(self) -> None:
+        self._flush_inspector_edits()
         save_project(self._project)
         self._refresh_project_combo()
         self.project_saved.emit(self._project.id)
         QMessageBox.information(self, "Đã lưu", f"Đã lưu dự án '{self._project.title}'.")
 
     def _delete_current_project(self) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, "Đang xử lý", "Vui lòng đợi tác vụ đang chạy hoàn tất hoặc bấm Dừng.")
+            return
         reply = QMessageBox.question(
             self, "Xác nhận xóa", f"Xóa dự án '{self._project.title}' và toàn bộ Keyframe của tập này?"
         )
@@ -811,8 +869,10 @@ class StoryboardPanel(QWidget):
         existing_chars = load_characters()
         existing_locs = load_locations()
 
+        self._script_target_project_id = self._project.id
         self.ai_split_btn.setEnabled(False)
         self.ai_split_btn.setText("⏳ AI Đạo diễn đang phân cảnh...")
+        self._set_project_controls_enabled(False)
 
         def run_split() -> dict:
             provider = GeminiScriptProvider(self.config)
@@ -831,8 +891,14 @@ class StoryboardPanel(QWidget):
         self._script_worker.start()
 
     def _on_storyboard_ok(self, data: dict) -> None:
+        self._script_worker = None
         self.ai_split_btn.setEnabled(True)
         self.ai_split_btn.setText("✨ AI Đạo diễn tách kịch bản && phân cảnh")
+        self._set_project_controls_enabled(True)
+        if not isinstance(data, dict) or (
+            self._script_target_project_id and self._project.id != self._script_target_project_id
+        ):
+            return
 
         style_id = str(self.style_combo.currentData() or "donghua_3d")
         self._project.title = data.get("episode_title") or self._project.title
@@ -893,21 +959,36 @@ class StoryboardPanel(QWidget):
 
         # Build shots
         new_shots: list[StoryboardShot] = []
-        for raw_sh in data.get("shots") or []:
+        raw_shots = data.get("shots")
+        if not isinstance(raw_shots, list):
+            raw_shots = []
+        for raw_sh in raw_shots:
+            if not isinstance(raw_sh, dict):
+                continue
+            try:
+                idx_val = int(raw_sh.get("index", len(new_shots) + 1) or (len(new_shots) + 1))
+            except (TypeError, ValueError):
+                idx_val = len(new_shots) + 1
+            try:
+                dur_val = max(2, min(30, int(raw_sh.get("duration_seconds", 4) or 4)))
+            except (TypeError, ValueError):
+                dur_val = 4
+            chars_raw = raw_sh.get("characters")
+            chars_list = [str(c).strip() for c in chars_raw] if isinstance(chars_raw, list) else []
             new_shots.append(
                 StoryboardShot(
-                    index=raw_sh.get("index", len(new_shots) + 1),
-                    camera=raw_sh.get("camera", "Medium Shot"),
-                    characters=list(raw_sh.get("characters") or []),
-                    location=raw_sh.get("location", ""),
-                    image_prompt=raw_sh.get("image_prompt", ""),
-                    motion_prompt=raw_sh.get("motion_prompt", ""),
-                    dialogue=raw_sh.get("dialogue", ""),
-                    speaker=raw_sh.get("speaker", ""),
-                    emotion=raw_sh.get("emotion", ""),
-                    duration_seconds=int(raw_sh.get("duration_seconds", 4)),
-                    transition=raw_sh.get("transition", "cut"),
-                    hud_text=raw_sh.get("hud_text", ""),
+                    index=idx_val,
+                    camera=str(raw_sh.get("camera") or "Medium Shot"),
+                    characters=chars_list,
+                    location=str(raw_sh.get("location") or ""),
+                    image_prompt=str(raw_sh.get("image_prompt") or ""),
+                    motion_prompt=str(raw_sh.get("motion_prompt") or ""),
+                    dialogue=str(raw_sh.get("dialogue") or ""),
+                    speaker=str(raw_sh.get("speaker") or ""),
+                    emotion=str(raw_sh.get("emotion") or ""),
+                    duration_seconds=dur_val,
+                    transition=str(raw_sh.get("transition") or "cut"),
+                    hud_text=str(raw_sh.get("hud_text") or ""),
                     status="draft",
                 )
             )
@@ -933,9 +1014,55 @@ class StoryboardPanel(QWidget):
         QMessageBox.information(self, "Hoàn tất tách kịch bản", msg)
 
     def _on_storyboard_err(self, err: str) -> None:
+        self._script_worker = None
         self.ai_split_btn.setEnabled(True)
         self.ai_split_btn.setText("✨ AI Đạo diễn tách kịch bản && phân cảnh")
+        self._set_project_controls_enabled(True)
         QMessageBox.warning(self, "Lỗi tách kịch bản", err)
+
+    def _get_cached_thumb_icon(self, path: str) -> Optional[QIcon]:
+        p = Path(path)
+        if not path or not p.is_file():
+            return None
+        try:
+            mtime_ns = p.stat().st_mtime_ns
+        except OSError:
+            return None
+        key = (str(p), mtime_ns)
+        cached = self._thumb_icon_cache.get(key)
+        if cached is not None:
+            return cached
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        src_sz = reader.size()
+        if src_sz.isValid():
+            reader.setScaledSize(src_sz.scaled(QSize(88, 50), Qt.KeepAspectRatio))
+        qimg = reader.read()
+        if qimg.isNull():
+            return None
+        icon = QIcon(QPixmap.fromImage(qimg))
+        if len(self._thumb_icon_cache) >= 256:
+            self._thumb_icon_cache.clear()
+        self._thumb_icon_cache[key] = icon
+        return icon
+
+    def _update_shot_row_text(self, row: int, shot: StoryboardShot) -> None:
+        chars_str = ", ".join(shot.characters) if shot.characters else "(Chưa gắn)"
+        cam_item = QTableWidgetItem(f"{shot.camera}\n{chars_str}")
+        cam_item.setToolTip(f"Góc máy: {shot.camera}\nNhân vật: {chars_str}")
+        cam_item.setFlags(cam_item.flags() & ~Qt.ItemIsEditable)
+        self.shot_table.setItem(row, 2, cam_item)
+
+        dlg_text = shot.dialogue or shot.image_prompt or "(Trống)"
+        dlg_item = QTableWidgetItem(dlg_text[:90] + ("..." if len(dlg_text) > 90 else ""))
+        dlg_item.setToolTip(dlg_text)
+        dlg_item.setFlags(dlg_item.flags() & ~Qt.ItemIsEditable)
+        self.shot_table.setItem(row, 3, dlg_item)
+
+        dur_item = QTableWidgetItem(f"{shot.duration_seconds}s")
+        dur_item.setTextAlignment(Qt.AlignCenter)
+        dur_item.setFlags(dur_item.flags() & ~Qt.ItemIsEditable)
+        self.shot_table.setItem(row, 4, dur_item)
 
     def _refresh_shot_table(self) -> None:
         prev_row = self.shot_table.currentRow()
@@ -958,33 +1085,17 @@ class StoryboardPanel(QWidget):
         self.shot_table.setItem(row, 0, num_item)
 
         thumb_item = QTableWidgetItem()
-        if shot.keyframe_path and Path(shot.keyframe_path).is_file():
-            pix = QPixmap(shot.keyframe_path)
-            if not pix.isNull():
-                thumb_item.setIcon(QIcon(pix.scaled(88, 50, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
-                thumb_item.setToolTip("Bấm vào ảnh để xem lớn & phóng to")
+        icon = self._get_cached_thumb_icon(shot.keyframe_path) if shot.keyframe_path else None
+        if icon is not None:
+            thumb_item.setIcon(icon)
+            thumb_item.setToolTip("Nhấp đúp vào ảnh để xem lớn & phóng to")
         else:
             thumb_item.setText("—")
             thumb_item.setTextAlignment(Qt.AlignCenter)
         thumb_item.setFlags(thumb_item.flags() & ~Qt.ItemIsEditable)
         self.shot_table.setItem(row, 1, thumb_item)
 
-        chars_str = ", ".join(shot.characters) if shot.characters else "(Chưa gắn)"
-        cam_item = QTableWidgetItem(f"{shot.camera}\n{chars_str}")
-        cam_item.setToolTip(f"Góc máy: {shot.camera}\nNhân vật: {chars_str}")
-        cam_item.setFlags(cam_item.flags() & ~Qt.ItemIsEditable)
-        self.shot_table.setItem(row, 2, cam_item)
-
-        dlg_text = shot.dialogue or shot.image_prompt or "(Trống)"
-        dlg_item = QTableWidgetItem(dlg_text[:90] + ("..." if len(dlg_text) > 90 else ""))
-        dlg_item.setToolTip(dlg_text)
-        dlg_item.setFlags(dlg_item.flags() & ~Qt.ItemIsEditable)
-        self.shot_table.setItem(row, 3, dlg_item)
-
-        dur_item = QTableWidgetItem(f"{shot.duration_seconds}s")
-        dur_item.setTextAlignment(Qt.AlignCenter)
-        dur_item.setFlags(dur_item.flags() & ~Qt.ItemIsEditable)
-        self.shot_table.setItem(row, 4, dur_item)
+        self._update_shot_row_text(row, shot)
 
         label, bg_hex, fg_hex = SHOT_STATUS_BADGES.get(
             shot.status, ("Nháp", "#1E293B", "#CBD5E1")
@@ -1022,6 +1133,7 @@ class StoryboardPanel(QWidget):
         return None
 
     def _on_shot_row_changed(self, current_row: int, _col: int, _prev_row: int, _prev_col: int) -> None:
+        self._flush_inspector_edits()
         if 0 <= current_row < len(self._project.shots):
             self._load_shot_into_inspector(self._project.shots[current_row])
         else:
@@ -1113,6 +1225,16 @@ class StoryboardPanel(QWidget):
     def _save_inspector_to_shot(self) -> None:
         if self._loading_inspector:
             return
+        self._inspector_save_timer.start()
+
+    def _flush_inspector_edits(self) -> None:
+        if self._inspector_save_timer.isActive():
+            self._inspector_save_timer.stop()
+            self._commit_inspector_to_shot()
+
+    def _commit_inspector_to_shot(self) -> None:
+        if self._loading_inspector:
+            return
         shot = self._current_shot()
         if shot is None:
             return
@@ -1130,9 +1252,13 @@ class StoryboardPanel(QWidget):
 
         row = self.shot_table.currentRow()
         if row >= 0:
-            self._populate_shot_row(row, shot)
+            self._update_shot_row_text(row, shot)
 
     def _add_blank_shot(self) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, "Đang xử lý", "Vui lòng đợi tác vụ đang chạy hoàn tất hoặc bấm Dừng.")
+            return
+        self._flush_inspector_edits()
         idx = len(self._project.shots) + 1
         shot = StoryboardShot(
             index=idx,
@@ -1147,6 +1273,10 @@ class StoryboardPanel(QWidget):
         self._update_summary_label()
 
     def _delete_selected_shot(self) -> None:
+        if self._is_busy():
+            QMessageBox.information(self, "Đang xử lý", "Không thể xóa cảnh khi đang vẽ Keyframe hoặc tách kịch bản.")
+            return
+        self._inspector_save_timer.stop()
         row = self.shot_table.currentRow()
         if row < 0 or row >= len(self._project.shots):
             return
@@ -1191,7 +1321,11 @@ class StoryboardPanel(QWidget):
                 parent=self,
             ).exec()
 
-    def _start_keyframe_batch(self, shots: list[StoryboardShot]) -> None:
+    def _start_keyframe_batch(
+        self,
+        shots: list[StoryboardShot],
+        force_random_seed: bool = False,
+    ) -> None:
         if self._kf_worker is not None and self._kf_worker.isRunning():
             return
         if self.config.image_provider == "gemini" and not get_effective_api_key(self.config):
@@ -1203,11 +1337,15 @@ class StoryboardPanel(QWidget):
             QMessageBox.information(self, "Thông báo", "Không có cảnh nào để vẽ Keyframe.")
             return
 
+        self._flush_inspector_edits()
         save_project(self._project)
+        self._kf_target_project_id = self._project.id
+        self._kf_batch_errors = []
         self.draw_sel_btn.setEnabled(False)
         self.draw_all_btn.setEnabled(False)
         self.redraw_one_btn.setEnabled(False)
         self.stop_kf_btn.setEnabled(True)
+        self._set_project_controls_enabled(False)
 
         self._kf_worker = _BatchKeyframeWorker(
             config=self.config,
@@ -1217,6 +1355,7 @@ class StoryboardPanel(QWidget):
             aspect_ratio=self._project.aspect_ratio,
             profiles=load_characters(),
             locations=load_locations(),
+            force_random_seed=force_random_seed,
             parent=self,
         )
         self._kf_worker.progress_changed.connect(
@@ -1234,7 +1373,7 @@ class StoryboardPanel(QWidget):
         if shot is None:
             QMessageBox.information(self, "Chưa chọn", "Vui lòng chọn 1 cảnh trong bảng bên trái.")
             return
-        self._start_keyframe_batch([shot])
+        self._start_keyframe_batch([shot], force_random_seed=True)
 
     def _draw_all_keyframes(self) -> None:
         if not self._project.shots:
@@ -1261,6 +1400,8 @@ class StoryboardPanel(QWidget):
             self.stop_kf_btn.setEnabled(False)
 
     def _on_kf_shot_done(self, shot_id: str, image_path: str) -> None:
+        if self._kf_target_project_id and self._project.id != self._kf_target_project_id:
+            return
         for row, shot in enumerate(self._project.shots):
             if shot.id == shot_id:
                 shot.keyframe_path = image_path
@@ -1275,27 +1416,42 @@ class StoryboardPanel(QWidget):
         self.project_saved.emit(self._project.id)
 
     def _on_kf_shot_err(self, shot_id: str, err: str) -> None:
+        if self._kf_target_project_id and self._project.id != self._kf_target_project_id:
+            return
+        idx_label = shot_id
         for row, shot in enumerate(self._project.shots):
             if shot.id == shot_id:
                 shot.status = "error"
+                idx_label = f"Cảnh #{shot.index} [{shot_id}]"
                 self._populate_shot_row(row, shot)
                 break
         save_project(self._project)
-        QMessageBox.warning(self, f"Lỗi vẽ Keyframe [{shot_id}]", err)
+        self._kf_batch_errors.append(f"• {idx_label}: {err}")
 
     def _on_kf_batch_finished(self, cancelled: bool) -> None:
         self.draw_sel_btn.setEnabled(True)
         self.draw_all_btn.setEnabled(True)
         self.redraw_one_btn.setEnabled(True)
         self.stop_kf_btn.setEnabled(False)
+        self._set_project_controls_enabled(True)
         self.draw_all_btn.setText("🎨 Vẽ TẤT CẢ Keyframe")
         self._update_shot_stats()
+        if self._kf_batch_errors:
+            preview_errs = "\n".join(self._kf_batch_errors[:8])
+            if len(self._kf_batch_errors) > 8:
+                preview_errs += f"\n... và {len(self._kf_batch_errors) - 8} lỗi khác."
+            QMessageBox.warning(
+                self,
+                f"Có {len(self._kf_batch_errors)} lỗi khi vẽ Keyframe",
+                preview_errs,
+            )
+            return
         if not cancelled:
             QMessageBox.information(
                 self, "Hoàn tất vẽ Keyframe", "Đã vẽ xong các ảnh Keyframe cho bảng phân cảnh."
             )
 
-    def _build_video_task_for_shot(self, shot: StoryboardShot) -> VideoTask:
+    def _build_video_task_for_shot(self, shot: StoryboardShot, mark_queued: bool = True) -> VideoTask:
         preset = get_style_preset(self._project.style_preset)
         motion = (shot.motion_prompt or shot.image_prompt or shot.dialogue or "Smooth cinematic motion").strip()
         task = VideoTask(
@@ -1311,11 +1467,13 @@ class StoryboardPanel(QWidget):
             project_id=self._project.id,
             shot_id=shot.id,
         )
-        shot.video_task_id = task.id
-        shot.status = "video_queued"
+        if mark_queued:
+            shot.video_task_id = task.id
+            shot.status = "video_queued"
         return task
 
     def _render_selected_shot(self) -> None:
+        self._flush_inspector_edits()
         shot = self._current_shot()
         if shot is None:
             return
@@ -1324,12 +1482,15 @@ class StoryboardPanel(QWidget):
                 self, "Chưa có Keyframe", "Cảnh này chưa có ảnh Keyframe. Hãy vẽ hoặc chọn ảnh trước."
             )
             return
-        task = self._build_video_task_for_shot(shot)
-        save_project(self._project)
-        self._refresh_shot_table()
+        has_key = bool(get_effective_api_key(self.config))
+        task = self._build_video_task_for_shot(shot, mark_queued=has_key)
+        if has_key:
+            save_project(self._project)
+            self._refresh_shot_table()
         self.enqueue_requested.emit([task], True)
 
     def _render_all_ready_shots(self) -> None:
+        self._flush_inspector_edits()
         ready_shots = [
             s
             for s in self._project.shots
@@ -1342,9 +1503,11 @@ class StoryboardPanel(QWidget):
                 "Chưa có cảnh nào có ảnh Keyframe. Hãy bấm '🎨 Vẽ TẤT CẢ Keyframe' trước.",
             )
             return
-        tasks = [self._build_video_task_for_shot(s) for s in ready_shots]
-        save_project(self._project)
-        self._refresh_shot_table()
+        has_key = bool(get_effective_api_key(self.config))
+        tasks = [self._build_video_task_for_shot(s, mark_queued=has_key) for s in ready_shots]
+        if has_key:
+            save_project(self._project)
+            self._refresh_shot_table()
         self.enqueue_requested.emit(tasks, True)
 
     def on_shot_video_completed(self, project_id: str, shot_id: str, output_path: str) -> None:

@@ -38,8 +38,14 @@ class TaskQueueManager(QObject):
         self._cancel_events: dict[str, threading.Event] = {}
 
     def update_config(self, config: AppConfig) -> None:
-        """Update active configuration reference."""
-        self.config = config
+        """Update active configuration reference thread-safely."""
+        with self._lock:
+            self.config = config
+
+    def list_tasks_snapshot(self) -> list[VideoTask]:
+        """Return a thread-safe shallow snapshot of queued/history tasks."""
+        with self._lock:
+            return list(self.tasks)
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
         desired = max(1, min(5, int(self.config.max_concurrent)))
@@ -137,7 +143,11 @@ class TaskQueueManager(QObject):
         count = 0
         with self._lock:
             for task in self.tasks:
-                if task.id in id_set and task.id not in self._active_futures:
+                if (
+                    task.id in id_set
+                    and task.id not in self._active_futures
+                    and task.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+                ):
                     self._prepare_task_for_retry(task)
                     count += 1
             if count:
@@ -181,16 +191,20 @@ class TaskQueueManager(QObject):
 
     def _run_task(self, task_id: str, cancel_event: threading.Event) -> None:
         start_ts = time.monotonic()
-        task = self.get_task(task_id)
+        with self._lock:
+            task = next((t for t in self.tasks if t.id == task_id), None)
+            cfg_snapshot = self.config
         if task is None:
             return
 
-        service = GeminiVideoService(self.config)
-        output_dir = Path(self.config.output_dir)
+        service = GeminiVideoService(cfg_snapshot)
+        output_dir = Path(cfg_snapshot.output_dir)
 
-        def on_progress(msg: str) -> None:
+        def on_progress(msg: str, status_override: Optional[TaskStatus] = None) -> None:
             with self._lock:
-                if "tải video" in msg.lower():
+                if status_override is not None:
+                    task.status = status_override
+                elif "tải video" in msg.lower():
                     task.status = TaskStatus.DOWNLOADING
                 task.progress_message = msg
             self.task_updated.emit(task_id)
@@ -246,8 +260,8 @@ class TaskQueueManager(QObject):
                 self._active_futures.pop(task_id, None)
                 self._cancel_events.pop(task_id, None)
                 still_running = bool(self._active_futures)
-            self.task_updated.emit(task_id)
-            self.running_changed.emit(still_running)
+                self.task_updated.emit(task_id)
+                self.running_changed.emit(still_running)
 
     def _emit_log(self, msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -258,8 +272,16 @@ class TaskQueueManager(QObject):
         with self._lock:
             for event in self._cancel_events.values():
                 event.set()
+            for task in self.tasks:
+                if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.DOWNLOADING):
+                    task.status = TaskStatus.CANCELLED
+                    task.progress_message = "Đã dừng khi thoát"
+            self._active_futures.clear()
+            self._cancel_events.clear()
             save_history(self.tasks)
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
+            executor = self._executor
             self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        self.running_changed.emit(False)
 

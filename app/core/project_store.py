@@ -3,20 +3,36 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
-from app.config import PROJECTS_DIR
+from app.config import PROJECTS_DIR, atomic_write_text, backup_corrupt_file
 from app.models import DramaProject, now_iso
 
 if TYPE_CHECKING:
     from app.core.timeline import EditTimeline
 
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_project_id(project_id: str) -> str:
+    """Validate project_id to block path traversal outside PROJECTS_DIR."""
+    pid = (project_id or "").strip()
+    if not _PROJECT_ID_RE.fullmatch(pid):
+        raise ValueError(f"Invalid project_id: {project_id!r}")
+    root = PROJECTS_DIR.resolve()
+    candidate = (root / pid).resolve()
+    if not candidate.is_relative_to(root) or candidate == root:
+        raise ValueError(f"Unsafe project_id path: {project_id!r}")
+    return pid
+
 
 def get_project_dir(project_id: str) -> Path:
     """Return directory path for a specific project."""
-    return PROJECTS_DIR / project_id
+    pid = validate_project_id(project_id)
+    return PROJECTS_DIR / pid
 
 
 def get_project_keyframes_dir(project_id: str) -> Path:
@@ -57,7 +73,7 @@ def get_project_timeline_path(project_id: str) -> Path:
 def save_timeline(project_id: str, timeline: EditTimeline) -> Path:
     """Persist an EditTimeline to data/projects/<id>/timeline.json."""
     tl_path = get_project_timeline_path(project_id)
-    tl_path.write_text(timeline.to_json(), encoding="utf-8")
+    atomic_write_text(tl_path, timeline.to_json(), encoding="utf-8")
     return tl_path
 
 
@@ -65,12 +81,16 @@ def load_timeline(project_id: str) -> Optional[EditTimeline]:
     """Load an EditTimeline from data/projects/<id>/timeline.json if valid."""
     from app.core.timeline import EditTimeline
 
-    tl_path = get_project_dir(project_id) / "timeline.json"
+    try:
+        tl_path = get_project_dir(project_id) / "timeline.json"
+    except ValueError:
+        return None
     if not tl_path.is_file():
         return None
     try:
         return EditTimeline.from_json(tl_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(tl_path, exc)
         return None
 
 
@@ -81,7 +101,8 @@ def save_project(project: DramaProject) -> Path:
     proj_dir.mkdir(parents=True, exist_ok=True)
     project.updated_at = now_iso()
     project_file = proj_dir / "project.json"
-    project_file.write_text(
+    atomic_write_text(
+        project_file,
         json.dumps(project.to_dict(), indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -90,14 +111,18 @@ def save_project(project: DramaProject) -> Path:
 
 def load_project(project_id: str) -> Optional[DramaProject]:
     """Load a single DramaProject by ID or return None if missing/corrupt."""
-    project_file = get_project_dir(project_id) / "project.json"
+    try:
+        project_file = get_project_dir(project_id) / "project.json"
+    except ValueError:
+        return None
     if not project_file.is_file():
         return None
     try:
         raw = json.loads(project_file.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             return DramaProject.from_dict(raw)
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(project_file, exc)
         return None
     return None
 
@@ -120,6 +145,9 @@ def delete_project(project_id: str) -> None:
     """Delete a project directory and all its local assets."""
     if not project_id:
         return
-    proj_dir = get_project_dir(project_id)
+    try:
+        proj_dir = get_project_dir(project_id)
+    except ValueError:
+        return
     if proj_dir.exists() and proj_dir.is_dir():
         shutil.rmtree(proj_dir, ignore_errors=True)

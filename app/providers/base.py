@@ -106,6 +106,9 @@ class ImageProvider(ABC):
         aspect_ratio: str = "16:9",
         reference_images: Optional[list[str]] = None,
         negative_prompt: str = "",
+        seed: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> str:
         """Generate a single image saved to output_path and return its file path."""
 
@@ -122,6 +125,19 @@ class ImageProvider(ABC):
     ) -> list[str]:
         """Generate a consistent 4-angle character sheet and return saved paths."""
 
+    def generate_location_views(
+        self,
+        location_name: str,
+        description: str,
+        style_preset_id: str,
+        output_dir: Path,
+        base_image: Optional[str] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list[str]:
+        """Generate consistent environment/location views (optional override)."""
+        raise NotImplementedError("Provider does not implement location view generation.")
+
 
 class ScriptProvider(ABC):
     """Abstract interface for AI director storyboarding."""
@@ -134,5 +150,6 @@ class ScriptProvider(ABC):
         num_shots: int = 10,
         aspect_ratio: str = "16:9",
         existing_characters: Optional[list[Any]] = None,
+        existing_locations: Optional[list[Any]] = None,
     ) -> dict[str, Any]:
         """Convert a story premise into structured characters and storyboard shots."""

@@ -31,13 +31,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig
+from app.config import AppConfig, get_effective_api_key
 from app.services.music_remix_service import (
     DEFAULT_LYRIA_MODELS,
     MUSIC_GENRE_PRESETS,
     MusicRemixService,
     detect_local_music_env,
 )
+from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.widgets.async_worker import AsyncCallThread
 from app.ui.widgets.flow_layout import FlowLayout
 
@@ -79,6 +80,7 @@ class MusicRemixPanel(QWidget):
         self._last_output_audio: str = ""
         self._analyze_worker: Optional[AsyncCallThread] = None
         self._stems_worker: Optional[AsyncCallThread] = None
+        self._env_worker: Optional[AsyncCallThread] = None
         self._remix_worker: Optional[_RemixWorker] = None
 
         root = QVBoxLayout(self)
@@ -104,6 +106,9 @@ class MusicRemixPanel(QWidget):
         file_row.setSpacing(8)
         self.audio_path_edit = QLineEdit()
         self.audio_path_edit.setPlaceholderText("Chọn file bài hát gốc (.mp3, .wav, .m4a, .flac)...")
+        self.audio_path_edit.textChanged.connect(
+            lambda txt: self.play_src_btn.setEnabled(bool(txt.strip() and Path(txt.strip()).is_file()))
+        )
         self.pick_audio_btn = QPushButton("📂 Chọn bài hát")
         self.pick_audio_btn.setProperty("compact", True)
         self.pick_audio_btn.setCursor(Qt.PointingHandCursor)
@@ -395,11 +400,23 @@ class MusicRemixPanel(QWidget):
         self.fal_opts_widget.setVisible(eng == "fal_acestep")
 
     def _refresh_local_env_banner(self) -> None:
-        env = detect_local_music_env(self.config)
-        gpu_txt = f"{env['gpu_name']} ({env['vram_mb']} MB VRAM)" if env["gpu_name"] else "Không thấy GPU NVIDIA (chạy CPU)"
-        ff_txt = "✅ FFmpeg" if env["ffmpeg_available"] else "⚠️ Thiếu FFmpeg"
-        dm_txt = "✅ Demucs" if env["has_demucs"] else "⚪ Chưa cài Demucs"
-        ai_txt = "✅ PyTorch+Transformers" if (env["has_torch"] and env["has_transformers"]) else "⚪ Chưa cài MusicGen"
+        if self._env_worker is not None:
+            try:
+                if self._env_worker.isRunning():
+                    return
+            except RuntimeError:
+                pass
+        cfg = self.config
+        self._env_worker = AsyncCallThread(detect_local_music_env, cfg, parent=self)
+        self._env_worker.finished_ok.connect(self._apply_local_env_banner)
+        self._env_worker.finished_err.connect(lambda _err: None)
+        self._env_worker.start()
+
+    def _apply_local_env_banner(self, env: dict[str, Any]) -> None:
+        gpu_txt = f"{env['gpu_name']} ({env['vram_mb']} MB VRAM)" if env.get("gpu_name") else "Không thấy GPU NVIDIA (chạy CPU)"
+        ff_txt = "✅ FFmpeg" if env.get("ffmpeg_available") else "⚠️ Thiếu FFmpeg"
+        dm_txt = "✅ Demucs" if env.get("has_demucs") else "⚪ Chưa cài Demucs"
+        ai_txt = "✅ PyTorch+Transformers" if (env.get("has_torch") and env.get("has_transformers")) else "⚪ Chưa cài MusicGen"
         self.env_status_lbl.setText(
             f"Phần cứng: {gpu_txt} · {ff_txt} · {dm_txt} · {ai_txt}. "
             "(Với GPU 4GB VRAM, Local AI chạy MusicGen-Small fp16 hoặc FFmpeg DSP mượt mà)."
@@ -419,6 +436,16 @@ class MusicRemixPanel(QWidget):
         if self._remix_worker is not None and self._remix_worker.isRunning():
             self._remix_worker.cancel_event.set()
             self._remix_worker.wait(2000)
+        for attr in ("_analyze_worker", "_stems_worker", "_env_worker"):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.request_cancel()
+                        worker.wait(1500)
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
         self.stop_btn.setEnabled(False)
 
     def _set_busy(self, busy: bool) -> None:
@@ -440,8 +467,8 @@ class MusicRemixPanel(QWidget):
 
     def _play_source_audio(self) -> None:
         p = self.audio_path_edit.text().strip()
-        if p and Path(p).is_file():
-            os.startfile(p)
+        if p:
+            open_path_safely(self, p, title="Không thể phát nhạc gốc")
 
     def _music_output_dir(self) -> Path:
         out = Path(self.config.output_dir) / "music_remixes"
@@ -536,6 +563,34 @@ class MusicRemixPanel(QWidget):
         custom_style = self.custom_style_edit.text().strip()
         orig_tags = self.orig_tags_edit.text().strip()
         lyrics = self.lyrics_edit.toPlainText().strip()
+
+        if eng == "lyria":
+            if not get_effective_api_key(self.config):
+                QMessageBox.warning(self, "Thiếu API Key", "Vui lòng nhập Gemini API Key trong tab Cài đặt.")
+                return
+            if self.keep_vocal_cb.isChecked() and (not src_path or not Path(src_path).is_file()):
+                QMessageBox.warning(self, "Thiếu file nhạc gốc", "Chế độ Giữ giọng gốc cần chọn file nhạc gốc hợp lệ.")
+                return
+        elif eng == "fal_acestep":
+            if not (self.config.fal_api_key or "").strip():
+                QMessageBox.warning(self, "Thiếu fal.ai API Key", "Vui lòng nhập fal.ai API Key trong tab Cài đặt.")
+                return
+            has_local = bool(src_path and Path(src_path).is_file())
+            has_url = src_url.startswith(("http://", "https://"))
+            if not has_local and not has_url:
+                QMessageBox.warning(self, "Thiếu nguồn nhạc", "Vui lòng chọn file nhạc gốc hoặc nhập Audio URL (http/https).")
+                return
+        elif eng == "suno":
+            if not (self.config.suno_api_base or "").strip().startswith(("http://", "https://")):
+                QMessageBox.warning(self, "Thiếu Suno Base URL", "Vui lòng cấu hình Suno API Base URL hợp lệ trong tab Cài đặt.")
+                return
+            if not (self.config.suno_api_key or "").strip():
+                QMessageBox.warning(self, "Thiếu Suno API Key", "Vui lòng nhập Suno API Key trong tab Cài đặt.")
+                return
+            if not src_url.startswith(("http://", "https://")):
+                QMessageBox.warning(self, "Thiếu Audio URL", "Suno API yêu cầu nhập Audio URL (http/https).")
+                return
+
         stem = Path(src_path).stem if src_path else "song"
         out_path = self._music_output_dir() / f"{stem}_{genre_id}_{eng}_{int(time.time())}.mp3"
 
@@ -660,11 +715,11 @@ class MusicRemixPanel(QWidget):
             QMessageBox.warning(self, "Remix thất bại", msg)
 
     def _play_output_audio(self) -> None:
-        if self._last_output_audio and Path(self._last_output_audio).is_file():
-            os.startfile(self._last_output_audio)
+        if self._last_output_audio:
+            open_path_safely(self, self._last_output_audio, title="Không thể phát nhạc kết quả")
 
     def _open_music_output_dir(self) -> None:
-        os.startfile(str(self._music_output_dir()))
+        open_path_safely(self, self._music_output_dir(), title="Không thể mở thư mục")
 
     def _send_to_auto_edit(self) -> None:
         if self._last_output_audio and Path(self._last_output_audio).is_file():

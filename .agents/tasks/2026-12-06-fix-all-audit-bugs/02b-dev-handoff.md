@@ -1,0 +1,24 @@
+# 02b-Dev-Handoff — Bàn Giao Hoàn Tất Fix Toàn Bộ Lỗi (`CR-01`..`CR-23`)
+
+- **Phạm vi hoàn thành:** Waves 1–4 (`39` files modified/deleted + `1` new shared desktop helper [app/ui/panels/_desktop_utils.py](file:///d:/Render%20Video/app/ui/panels/_desktop_utils.py)).
+- **Kiểm tra cú pháp (`py_compile`):** `PY_COMPILE_OK` trên toàn bộ `main.py` và `app/**/*.py`.
+- **An toàn Vùng Cấm & Dữ liệu:** Không sửa `.env*`, không cài package mới, không đụng `data/`. Đã có duyệt Giám đốc cho `app/ui/main_window.py` và `app/ui/widgets/*`.
+
+## Tóm Tắt Thay Đổi Theo Nhóm
+
+1. **Root & Core:**
+   - [main.py](file:///d:/Render%20Video/main.py): `RotatingFileHandler(maxBytes=5*1024*1024, backupCount=3)`.
+   - [requirements.txt](file:///d:/Render%20Video/requirements.txt), [run.bat](file:///d:/Render%20Video/run.bat), [start_comfyui.bat](file:///d:/Render%20Video/start_comfyui.bat): Khai báo `requests` & `aiohttp`, auto-sync deps khi vào venv, check tồn tại `COMFY_DIR` & hỗ trợ `PORT`.
+   - [app/config.py](file:///d:/Render%20Video/app/config.py), [app/models.py](file:///d:/Render%20Video/app/models.py), [app/core/project_store.py](file:///d:/Render%20Video/app/core/project_store.py), [app/core/timeline.py](file:///d:/Render%20Video/app/core/timeline.py): Atomic write (`atomic_write_text`), backup file lỗi (`backup_corrupt_file`), `safe_int`/`safe_float`, chống path traversal `validate_project_id`, re-index trùng lặp trong `DramaProject.from_dict`, cho phép fps `{24, 25, 30, 60}`, clamp `subtitle_segments` & giới hạn duration `600s`.
+2. **Providers (`app/providers/`):**
+   - [base.py](file:///d:/Render%20Video/app/providers/base.py): Hợp nhất tham số `seed`/`cancel_event`/`on_progress` trên `ImageProvider.generate_image`, thêm `generate_location_views` & `existing_locations`.
+   - [comfyui_image_provider.py](file:///d:/Render%20Video/app/providers/comfyui_image_provider.py): `Session`, TTL cache `/object_info` & upload cache `(path, mtime_ns, size)`, retry poll `/history`, `crop_position="pad"`, `start_at=0.20`, seed phân biệt theo `style_preset_id`.
+   - [free_image_provider.py](file:///d:/Render%20Video/app/providers/free_image_provider.py), [gemini_image_provider.py](file:///d:/Render%20Video/app/providers/gemini_image_provider.py), [gemini_script_provider.py](file:///d:/Render%20Video/app/providers/gemini_script_provider.py), [tts_provider.py](file:///d:/Render%20Video/app/providers/tts_provider.py): Fix khóa rate-limit Pollinations, fallback model 429/404/503/504, cache `list_image_models`, sửa `thinking_budget=0`, phục hồi trailing comma JSON, `max_retries=0` & in-stream cancel TTS, `WordBoundary` dedup, `ffprobe` timeout.
+3. **Services (`app/services/`):**
+   - [ffmpeg_service.py](file:///d:/Render%20Video/app/services/ffmpeg_service.py): Check đồng nhất codec/size/fps/SAR trước `-c copy`, `-filter_complex` concat cho video khác thông số, `escape_concat_path`, `extract_last_frame` an toàn clip ngắn & timeout.
+   - [auto_edit_service.py](file:///d:/Render%20Video/app/services/auto_edit_service.py): `_run_ffmpeg` (`Popen` + cancel/timeout), `_build_atempo_chain` cho `[0:a]`, cắt `trim_end`, bỏ scale 2× khi `kb="none"`, crop gọn HUD PNG, escape `{`/`}` ASS & `'` concat, `apad` trước `atrim`, `actual_schedule` đồng bộ phụ đề theo video thật, `ThreadPoolExecutor` Phase 1, `uuid` `work_dir`, 1-lệnh `ffprobe -of json` có cache.
+   - [capcut_export_service.py](file:///d:/Render%20Video/app/services/capcut_export_service.py): `target_timerange` nối tiếp, scale `source_timerange` theo speed & media limit, loop BGM, `materials_audios` trong meta, màu HUD chuẩn, suffix chống trùng.
+   - [gemini_video_service.py](file:///d:/Render%20Video/app/services/gemini_video_service.py), [music_remix_service.py](file:///d:/Render%20Video/app/services/music_remix_service.py), [ai_edit_planner.py](file:///d:/Render%20Video/app/services/ai_edit_planner.py), [task_queue.py](file:///d:/Render%20Video/app/services/task_queue.py): Fix `_download_from_uri`, poll retry & timeout, `separate_stems_demucs` pipe drain & process tree kill, `shlex` Windows, `aresample=44100`, VRAM cleanup, HTTP status checks, `list_tasks_snapshot()`, `shutdown()` cancellation, `retry_tasks` filter.
+4. **UI, Widgets & QSS:**
+   - Xóa [app/ui/widgets/image_preview_dialog.py](file:///d:/Render%20Video/app/ui/widgets/image_preview_dialog.py), cập nhật [async_worker.py](file:///d:/Render%20Video/app/ui/widgets/async_worker.py), [elided_label.py](file:///d:/Render%20Video/app/ui/widgets/elided_label.py), [flow_layout.py](file:///d:/Render%20Video/app/ui/widgets/flow_layout.py), [image_drop_box.py](file:///d:/Render%20Video/app/ui/widgets/image_drop_box.py), [resources/style.qss](file:///d:/Render%20Video/resources/style.qss).
+   - Cập nhật [main_window.py](file:///d:/Render%20Video/app/ui/main_window.py) và toàn bộ 11 panel UI (+ [_desktop_utils.py](file:///d:/Render%20Video/app/ui/panels/_desktop_utils.py)).

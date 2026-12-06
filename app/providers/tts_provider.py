@@ -135,6 +135,7 @@ def probe_audio_duration(audio_path: Path, config: AppConfig) -> float:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=15,
                 creationflags=_CREATE_NO_WINDOW,
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -241,6 +242,8 @@ class TTSProvider:
         chosen_voice = (voice_id or self.config.default_voice_id or "vi-VN-NamMinhNeural").strip()
 
         if chosen_voice.startswith("gemini-tts:"):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tạo giọng đọc.")
             voice_name = chosen_voice.split(":", 1)[1].strip() or "Charon"
             return self._synthesize_gemini(cleaned, output_dir, stem, voice_name, emotion)
 
@@ -281,24 +284,31 @@ class TTSProvider:
                     connector=connector,
                     connect_timeout=15,
                     receive_timeout=60,
-                    max_retries=2,
+                    max_retries=0,
                     retry_delay=1.5,
                 )
                 audio_chunks = bytearray()
-                boundaries: list[tuple[float, float, str]] = []
+                word_bounds: list[tuple[float, float, str]] = []
+                sent_bounds: list[tuple[float, float, str]] = []
                 async for chunk in communicate.stream():
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Đã hủy tạo giọng đọc.")
                     ctype = chunk.get("type")
                     if ctype == "audio":
                         data = chunk.get("data")
                         if data:
                             audio_chunks.extend(data)
                     elif ctype in ("WordBoundary", "SentenceBoundary"):
-                        offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
-                        dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
+                        offset_s = float(chunk.get("offset") or 0) / 10_000_000.0
+                        dur_s = float(chunk.get("duration") or 0) / 10_000_000.0
                         word = str(chunk.get("text") or "").strip()
                         if word:
-                            boundaries.append((offset_s, offset_s + max(0.08, dur_s), word))
-                return bytes(audio_chunks), boundaries
+                            entry = (offset_s, offset_s + max(0.08, dur_s), word)
+                            if ctype == "WordBoundary":
+                                word_bounds.append(entry)
+                            else:
+                                sent_bounds.append(entry)
+                return bytes(audio_chunks), word_bounds or sent_bounds
             finally:
                 await connector.close()
 
@@ -337,6 +347,12 @@ class TTSProvider:
         if not audio_bytes and last_exc is not None:
             raise last_exc
 
+        stale_wav = output_dir / f"{stem}.wav"
+        if stale_wav.is_file():
+            try:
+                stale_wav.unlink()
+            except OSError:
+                pass
         out_mp3.write_bytes(audio_bytes)
         duration = probe_audio_duration(out_mp3, self.config)
         if duration <= 0.0 and boundaries:
@@ -434,6 +450,14 @@ class TTSProvider:
             out_path = output_dir / f"{stem}.wav"
             sample_rate = _parse_sample_rate(mime_type, default_rate=24000)
             write_pcm_as_wav(audio_raw, out_path, sample_rate=sample_rate)
+
+        sibling_suffix = ".wav" if out_path.suffix == ".mp3" else ".mp3"
+        stale_sibling = output_dir / f"{stem}{sibling_suffix}"
+        if stale_sibling.is_file():
+            try:
+                stale_sibling.unlink()
+            except OSError:
+                pass
 
         duration = probe_audio_duration(out_path, self.config)
         if duration <= 0.0:

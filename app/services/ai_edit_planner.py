@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Any, Optional
 
@@ -94,17 +95,17 @@ class AIEditPlanner:
                 fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
                 if fence:
                     raw = fence.group(1).strip()
+                raw = re.sub(r",\s*([\]}])", r"\1", raw)
                 parsed = json.loads(raw)
                 return self._apply_updates(timeline, parsed)
             except Exception as exc:
                 last_exc = exc
-                err_str = str(exc)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    raise RuntimeError(
-                        f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{model_name}'."
-                    ) from exc
-                logger.warning("AIEditPlanner failed on %s: %s", model_name, err_str[:180])
+                logger.warning("AIEditPlanner failed on %s: %s", model_name, str(exc)[:180])
 
+        if last_exc is not None and ("429" in str(last_exc) or "RESOURCE_EXHAUSTED" in str(last_exc)):
+            raise RuntimeError(
+                f"API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED) cho '{candidates[-1]}'."
+            ) from last_exc
         raise RuntimeError(f"AI Biên tập không thể tối ưu timeline: {last_exc}")
 
     @staticmethod
@@ -112,9 +113,17 @@ class AIEditPlanner:
         updated = EditTimeline.from_dict(timeline.to_dict())
         items = parsed.get("clips") if isinstance(parsed, dict) else None
         if not isinstance(items, list):
-            return updated
+            raise ValueError("AI Biên tập trả về JSON thiếu danh sách 'clips'.")
 
-        by_id = {str(item.get("shot_id") or ""): item for item in items if isinstance(item, dict)}
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("shot_id") or "").strip()
+            if sid and sid not in by_id:
+                by_id[sid] = item
+
+        pad_s = max(0.0, float(getattr(updated, "pad_seconds", 0.35) or 0.35))
         for clip in updated.clips:
             patch = by_id.get(clip.shot_id)
             if not patch:
@@ -128,21 +137,23 @@ class AIEditPlanner:
             else:
                 try:
                     td = float(patch.get("transition_duration", clip.transition_duration or 0.45))
-                    clip.transition_duration = round(max(0.25, min(0.8, td)), 2)
+                    if math.isfinite(td):
+                        clip.transition_duration = round(max(0.25, min(0.8, td)), 2)
                 except (TypeError, ValueError):
                     pass
 
             if clip.source_type == "keyframe":
                 kb = str(patch.get("ken_burns") or clip.ken_burns).strip().lower()
-                if kb in KEN_BURNS_MODES and kb != "none":
+                if kb in KEN_BURNS_MODES:
                     clip.ken_burns = kb
             else:
                 clip.ken_burns = "none"
 
             try:
                 new_dur = float(patch.get("duration", clip.duration))
-                min_dur = max(1.5, (clip.audio_duration + 0.3) if clip.audio_duration > 0 else 1.5)
-                clip.duration = round(max(min_dur, min(20.0, new_dur)), 2)
+                if math.isfinite(new_dur):
+                    min_dur = max(1.5, (clip.audio_duration + pad_s) if clip.audio_duration > 0 else 1.5)
+                    clip.duration = round(max(min_dur, min(60.0, new_dur)), 2)
             except (TypeError, ValueError):
                 pass
 

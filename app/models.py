@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from app.config import CHARACTERS_FILE, DATA_DIR, HISTORY_FILE, LOCATIONS_FILE
+from app.config import (
+    CHARACTERS_FILE,
+    DATA_DIR,
+    HISTORY_FILE,
+    LOCATIONS_FILE,
+    atomic_write_text,
+    backup_corrupt_file,
+)
+
+
+def safe_int(val: Any, default: int) -> int:
+    """Parse integer safely from arbitrary JSON values."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+        return int(num)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(val: Any, default: float) -> float:
+    """Parse finite float safely from arbitrary JSON values."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
 
 
 class VideoMode(str, Enum):
@@ -72,7 +104,7 @@ class VideoTask:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     negative_prompt: str = ""
     engine: str = "interactions"
-    model: str = "gemini-omni-1.2-flash"
+    model: str = "gemini-omni-flash-preview"
     aspect_ratio: str = "16:9"
     duration_seconds: int = 8
     resolution: str = "720p"
@@ -124,25 +156,25 @@ class VideoTask:
             mode=mode,
             prompt=str(data.get("prompt", "")),
             negative_prompt=str(data.get("negative_prompt", "")),
-            engine=str(data.get("engine", "interactions")),
-            model=str(data.get("model", "gemini-omni-1.2-flash")),
-            aspect_ratio=str(data.get("aspect_ratio", "16:9")),
-            duration_seconds=int(data.get("duration_seconds", 8)),
-            resolution=str(data.get("resolution", "720p")),
-            start_image=str(data.get("start_image", "")),
-            end_image=str(data.get("end_image", "")),
+            engine=str(data.get("engine") or "interactions"),
+            model=str(data.get("model") or "gemini-omni-flash-preview"),
+            aspect_ratio=str(data.get("aspect_ratio") or "16:9"),
+            duration_seconds=max(1, safe_int(data.get("duration_seconds"), 8)),
+            resolution=str(data.get("resolution") or "720p"),
+            start_image=str(data.get("start_image") or ""),
+            end_image=str(data.get("end_image") or ""),
             reference_images=list(data.get("reference_images") or []),
-            previous_interaction_id=str(data.get("previous_interaction_id", "")),
-            project_id=str(data.get("project_id", "")),
-            shot_id=str(data.get("shot_id", "")),
+            previous_interaction_id=str(data.get("previous_interaction_id") or ""),
+            project_id=str(data.get("project_id") or ""),
+            shot_id=str(data.get("shot_id") or ""),
             status=status,
-            progress_message=str(data.get("progress_message", "")),
-            output_path=str(data.get("output_path", "")),
-            interaction_id=str(data.get("interaction_id", "")),
-            error_message=str(err),
+            progress_message=str(data.get("progress_message") or ""),
+            output_path=str(data.get("output_path") or ""),
+            interaction_id=str(data.get("interaction_id") or ""),
+            error_message=str(err or ""),
             created_at=str(data.get("created_at") or now_iso()),
-            completed_at=str(data.get("completed_at", "")),
-            elapsed_seconds=float(data.get("elapsed_seconds", 0.0)),
+            completed_at=str(data.get("completed_at") or ""),
+            elapsed_seconds=max(0.0, safe_float(data.get("elapsed_seconds"), 0.0)),
         )
 
 
@@ -241,22 +273,19 @@ class StoryboardShot:
         """Deserialize shot from a dict."""
         raw_subs = data.get("subtitle_segments") or []
         sub_segs = [dict(item) for item in raw_subs if isinstance(item, dict)]
-        try:
-            audio_dur = max(0.0, float(data.get("audio_duration", 0.0) or 0.0))
-        except (TypeError, ValueError):
-            audio_dur = 0.0
+        audio_dur = max(0.0, safe_float(data.get("audio_duration"), 0.0))
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:8]),
-            index=int(data.get("index", 1)),
+            index=max(1, safe_int(data.get("index"), 1)),
             camera=str(data.get("camera") or "Medium Shot"),
             characters=[str(c) for c in (data.get("characters") or []) if str(c).strip()],
-            location=str(data.get("location", "")),
-            image_prompt=str(data.get("image_prompt", "")),
-            motion_prompt=str(data.get("motion_prompt", "")),
-            dialogue=str(data.get("dialogue", "")),
-            speaker=str(data.get("speaker", "")),
-            emotion=str(data.get("emotion", "")),
-            duration_seconds=max(3, min(15, int(data.get("duration_seconds", 4)))),
+            location=str(data.get("location") or ""),
+            image_prompt=str(data.get("image_prompt") or ""),
+            motion_prompt=str(data.get("motion_prompt") or ""),
+            dialogue=str(data.get("dialogue") or ""),
+            speaker=str(data.get("speaker") or ""),
+            emotion=str(data.get("emotion") or ""),
+            duration_seconds=max(3, min(15, safe_int(data.get("duration_seconds"), 4))),
             transition=str(data.get("transition") or "cut"),
             hud_text=str(data.get("hud_text", "")),
             keyframe_path=str(data.get("keyframe_path", "")),
@@ -307,13 +336,15 @@ class DramaProject:
             for item in raw_shots
             if isinstance(item, dict)
         ]
-        for i, s in enumerate(shots, start=1):
-            if s.index <= 0:
+        seen_indices: set[int] = set()
+        needs_reindex = any(
+            s.index <= 0 or s.index in seen_indices or seen_indices.add(s.index)
+            for s in shots
+        )
+        if needs_reindex:
+            for i, s in enumerate(shots, start=1):
                 s.index = i
-        try:
-            bgm_vol = max(0.0, min(1.0, float(data.get("bgm_volume", 0.18))))
-        except (TypeError, ValueError):
-            bgm_vol = 0.18
+        bgm_vol = max(0.0, min(1.0, safe_float(data.get("bgm_volume"), 0.18)))
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:8]),
             title=str(data.get("title") or "Tập 1 — Chưa đặt tên"),
@@ -343,9 +374,10 @@ def load_history() -> list[VideoTask]:
     try:
         items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
         if not isinstance(items, list):
-            return []
+            raise ValueError("history.json is not a list")
         return [VideoTask.from_dict(item) for item in items if isinstance(item, dict)]
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(HISTORY_FILE, exc)
         return []
 
 
@@ -353,7 +385,8 @@ def save_history(tasks: list[VideoTask]) -> None:
     """Persist task history to data/history.json."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     payload = [task.to_dict() for task in tasks]
-    HISTORY_FILE.write_text(
+    atomic_write_text(
+        HISTORY_FILE,
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -367,9 +400,10 @@ def load_characters() -> list[CharacterProfile]:
     try:
         items = json.loads(CHARACTERS_FILE.read_text(encoding="utf-8"))
         if not isinstance(items, list):
-            return []
+            raise ValueError("characters.json is not a list")
         return [CharacterProfile.from_dict(item) for item in items if isinstance(item, dict)]
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(CHARACTERS_FILE, exc)
         return []
 
 
@@ -377,7 +411,8 @@ def save_characters(profiles: list[CharacterProfile]) -> None:
     """Persist character profiles to data/characters.json."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     payload = [profile.to_dict() for profile in profiles]
-    CHARACTERS_FILE.write_text(
+    atomic_write_text(
+        CHARACTERS_FILE,
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -391,9 +426,10 @@ def load_locations() -> list[LocationProfile]:
     try:
         items = json.loads(LOCATIONS_FILE.read_text(encoding="utf-8"))
         if not isinstance(items, list):
-            return []
+            raise ValueError("locations.json is not a list")
         return [LocationProfile.from_dict(item) for item in items if isinstance(item, dict)]
-    except Exception:
+    except Exception as exc:
+        backup_corrupt_file(LOCATIONS_FILE, exc)
         return []
 
 
@@ -401,7 +437,8 @@ def save_locations(profiles: list[LocationProfile]) -> None:
     """Persist location profiles to data/locations.json."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     payload = [profile.to_dict() for profile in profiles]
-    LOCATIONS_FILE.write_text(
+    atomic_write_text(
+        LOCATIONS_FILE,
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )

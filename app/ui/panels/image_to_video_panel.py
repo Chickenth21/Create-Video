@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -178,26 +179,41 @@ class ImageToVideoPanel(QWidget):
         ]
         self._append_images(files)
 
+    @staticmethod
+    def _norm_path(path: str) -> str:
+        try:
+            return os.path.normcase(str(Path(path).resolve()))
+        except OSError:
+            return os.path.normcase(str(path))
+
     def _append_images(self, paths: list[str]) -> None:
         existing = {
-            self.batch_table.item(r, 1).data(Qt.UserRole)
+            self._norm_path(str(self.batch_table.item(r, 1).data(Qt.UserRole) or ""))
             for r in range(self.batch_table.rowCount())
+            if self.batch_table.item(r, 1) is not None
         }
         default_prompt = self.shared_prompt_edit.text().strip() or (
             "Smooth cinematic motion bringing the scene to life"
         )
         for img_path in paths:
-            if not img_path or img_path in existing or not Path(img_path).is_file():
+            if not img_path or not Path(img_path).is_file():
                 continue
+            norm = self._norm_path(img_path)
+            if norm in existing:
+                continue
+            existing.add(norm)
             row = self.batch_table.rowCount()
             self.batch_table.insertRow(row)
 
             thumb_item = QTableWidgetItem()
-            pix = QPixmap(img_path)
-            if not pix.isNull():
-                thumb_item.setIcon(
-                    QIcon(pix.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                )
+            reader = QImageReader(img_path)
+            reader.setAutoTransform(True)
+            src_sz = reader.size()
+            if src_sz.isValid():
+                reader.setScaledSize(src_sz.scaled(QSize(48, 48), Qt.KeepAspectRatio))
+            qimg = reader.read()
+            if not qimg.isNull():
+                thumb_item.setIcon(QIcon(QPixmap.fromImage(qimg)))
             thumb_item.setFlags(thumb_item.flags() & ~Qt.ItemIsEditable)
             self.batch_table.setItem(row, 0, thumb_item)
 

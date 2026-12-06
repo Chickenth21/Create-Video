@@ -30,6 +30,7 @@ from app.providers.base import DEFAULT_VIETNAMESE_VOICES
 from app.providers.comfyui_image_provider import ComfyUIImageProvider
 from app.providers.gemini_image_provider import DEFAULT_IMAGE_MODELS, GeminiImageProvider
 from app.services.gemini_video_service import DEFAULT_VIDEO_MODELS, GeminiVideoService
+from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.widgets.async_worker import AsyncCallThread
 
 
@@ -279,6 +280,9 @@ class SettingsPanel(QWidget):
         ff_row.setSpacing(8)
         self.ffmpeg_edit = QLineEdit()
         self.ffmpeg_edit.setPlaceholderText("Để trống để tự tìm trong bin/ffmpeg.exe hoặc PATH")
+        self.ffmpeg_edit.textChanged.connect(
+            lambda _txt: self._refresh_ffmpeg_status(self._build_temp_config())
+        )
         self.browse_ff_btn = QPushButton("📂 Chọn ffmpeg.exe")
         self.browse_ff_btn.setCursor(Qt.PointingHandCursor)
         self.browse_ff_btn.clicked.connect(self._browse_ffmpeg)
@@ -304,10 +308,20 @@ class SettingsPanel(QWidget):
             self.music_model_combo.addItem(m)
         music_form.addRow("Model nhạc Google Lyria:", self.music_model_combo)
 
+        fal_row = QHBoxLayout()
+        fal_row.setSpacing(8)
         self.fal_key_edit = QLineEdit()
         self.fal_key_edit.setEchoMode(QLineEdit.Password)
         self.fal_key_edit.setPlaceholderText("Tùy chọn — API Key fal.ai để chạy ACE-Step Audio-to-Audio")
-        music_form.addRow("fal.ai API Key:", self.fal_key_edit)
+        self.toggle_fal_btn = QPushButton("👁 Hiện")
+        self.toggle_fal_btn.setCheckable(True)
+        self.toggle_fal_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_fal_btn.toggled.connect(
+            lambda checked: self._toggle_echo_visibility(self.fal_key_edit, self.toggle_fal_btn, checked)
+        )
+        fal_row.addWidget(self.fal_key_edit, 1)
+        fal_row.addWidget(self.toggle_fal_btn)
+        music_form.addRow("fal.ai API Key:", fal_row)
 
         suno_row = QHBoxLayout()
         suno_row.setSpacing(8)
@@ -316,8 +330,15 @@ class SettingsPanel(QWidget):
         self.suno_key_edit = QLineEdit()
         self.suno_key_edit.setEchoMode(QLineEdit.Password)
         self.suno_key_edit.setPlaceholderText("Suno API Key")
+        self.toggle_suno_btn = QPushButton("👁 Hiện")
+        self.toggle_suno_btn.setCheckable(True)
+        self.toggle_suno_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_suno_btn.toggled.connect(
+            lambda checked: self._toggle_echo_visibility(self.suno_key_edit, self.toggle_suno_btn, checked)
+        )
         suno_row.addWidget(self.suno_base_edit, 1)
         suno_row.addWidget(self.suno_key_edit, 1)
+        suno_row.addWidget(self.toggle_suno_btn)
         music_form.addRow("Suno API (Tùy chọn):", suno_row)
 
         self.local_acestep_edit = QLineEdit()
@@ -397,9 +418,31 @@ class SettingsPanel(QWidget):
             )
             self.ffmpeg_status_label.setStyleSheet("color: #FBBF24;")
 
+    @staticmethod
+    def _toggle_echo_visibility(edit: QLineEdit, btn: QPushButton, checked: bool) -> None:
+        edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
+        btn.setText("🙈 Ẩn" if checked else "👁 Hiện")
+
     def _toggle_key_visibility(self, checked: bool) -> None:
-        self.api_key_edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
-        self.toggle_key_btn.setText("🙈 Ẩn" if checked else "👁 Hiện")
+        self._toggle_echo_visibility(self.api_key_edit, self.toggle_key_btn, checked)
+
+    def stop_workers(self) -> None:
+        """Cancel and wait briefly for background settings checks before exit."""
+        for attr in (
+            "_test_worker",
+            "_models_worker",
+            "_comfy_test_worker",
+            "_comfy_ckpt_worker",
+        ):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.request_cancel()
+                        worker.wait(1500)
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
 
     def _on_engine_changed(self) -> None:
         eng = str(self.engine_combo.currentData() or "interactions")
@@ -565,7 +608,7 @@ class SettingsPanel(QWidget):
     def _open_comfyui_tools(self) -> None:
         tools_dir = PROJECT_ROOT / "tools" / "comfyui"
         tools_dir.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(tools_dir))
+        open_path_safely(self, tools_dir)
 
     def _browse_output_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục lưu Video", self.output_dir_edit.text())
@@ -574,8 +617,12 @@ class SettingsPanel(QWidget):
 
     def _open_output_dir(self) -> None:
         out = Path(self.output_dir_edit.text().strip() or self.config.output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(out))
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Không tạo được thư mục", f"{out}\n\n{exc}")
+            return
+        open_path_safely(self, out)
 
     def _browse_ffmpeg(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -587,7 +634,17 @@ class SettingsPanel(QWidget):
 
     def _save(self) -> None:
         updated = self._build_temp_config()
-        save_config(updated)
+        if updated.comfyui_url and not updated.comfyui_url.startswith(("http://", "https://")):
+            QMessageBox.warning(self, "URL không hợp lệ", "URL ComfyUI phải bắt đầu bằng http:// hoặc https://")
+            return
+        if updated.suno_api_base and not updated.suno_api_base.startswith(("http://", "https://")):
+            QMessageBox.warning(self, "URL không hợp lệ", "Suno API Base URL phải bắt đầu bằng http:// hoặc https://")
+            return
+        try:
+            save_config(updated)
+        except Exception as exc:
+            QMessageBox.warning(self, "Lỗi lưu cài đặt", f"Không thể ghi cấu hình:\n{exc}")
+            return
         self.config = updated
         self._refresh_ffmpeg_status(updated)
         self.settings_saved.emit(updated)

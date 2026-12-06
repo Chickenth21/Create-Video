@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from app.config import AppConfig, get_effective_api_key, load_config
 from app.models import TaskStatus
 from app.services.task_queue import TaskQueueManager
+from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.panels.auto_edit_panel import AutoEditPanel
 from app.ui.panels.character_sync_panel import CharacterSyncPanel
 from app.ui.panels.image_to_video_panel import ImageToVideoPanel
@@ -292,7 +293,7 @@ class MainWindow(QMainWindow):
             lambda: self._switch_to_widget(self.location_panel)
         )
         self.storyboard_panel.open_auto_edit_requested.connect(self._open_auto_edit_for_project)
-        self.storyboard_panel.project_saved.connect(self.auto_edit_panel.refresh_projects)
+        self.storyboard_panel.project_saved.connect(self.auto_edit_panel.on_external_project_updated)
 
         self.char_panel.characters_updated.connect(self.storyboard_panel.refresh_character_hints)
         self.location_panel.locations_updated.connect(self.storyboard_panel.refresh_location_hints)
@@ -379,12 +380,13 @@ class MainWindow(QMainWindow):
 
     def _on_shot_video_completed(self, project_id: str, shot_id: str, output_path: str) -> None:
         self.storyboard_panel.on_shot_video_completed(project_id, shot_id, output_path)
-        self.auto_edit_panel.refresh_projects(select_project_id=project_id)
+        self.auto_edit_panel.on_external_project_updated(project_id)
 
     def _refresh_header_badges(self) -> None:
         engine_label = "Interactions" if self.config.engine == "interactions" else "Veo"
         img_labels = {
             "pollinations_free": f"Pollinations Free ({self.config.pollinations_model})",
+            "comfyui_free": f"ComfyUI Local ({self.config.comfyui_checkpoint or 'Auto'})",
             "aihorde_free": "AI Horde Free",
             "auto": "Auto (Gemini -> Free)",
             "gemini": f"Gemini ({self.config.image_model})",
@@ -407,10 +409,11 @@ class MainWindow(QMainWindow):
         self.api_badge.style().polish(self.api_badge)
 
     def _update_results_tab_badge(self) -> None:
-        total = len(self.queue_manager.tasks)
+        tasks = self.queue_manager.list_tasks_snapshot()
+        total = len(tasks)
         active = sum(
             1
-            for t in self.queue_manager.tasks
+            for t in tasks
             if t.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.DOWNLOADING)
         )
         if active > 0:
@@ -424,7 +427,7 @@ class MainWindow(QMainWindow):
     def _open_output_folder(self) -> None:
         out_dir = Path(self.config.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(out_dir))
+        open_path_safely(self, out_dir, title="Không thể mở thư mục Output")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.queue_manager.is_running():
@@ -437,10 +440,17 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 event.ignore()
                 return
+        try:
+            self.storyboard_panel._flush_inspector_edits()
+        except Exception:
+            pass
         self.storyboard_panel.stop_workers()
         self.auto_edit_panel.stop_workers()
         self.music_remix_panel.stop_workers()
         self.char_panel.stop_workers()
         self.location_panel.stop_workers()
+        self.settings_panel.stop_workers()
+        self.results_panel.stop_workers()
+        self.text_panel.stop_workers()
         self.queue_manager.shutdown()
         event.accept()

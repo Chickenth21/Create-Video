@@ -125,6 +125,8 @@ class PollinationsImageProvider(ImageProvider):
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "GeminiVideoStudio/1.0"})
 
     def generate_image(
         self,
@@ -160,25 +162,36 @@ class PollinationsImageProvider(ImageProvider):
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("Đã hủy vẽ ảnh.")
 
+            # Reserve slot under lock, then sleep outside lock so concurrent threads serialize cleanly
+            wait_rem = 0.0
             with _POLLINATIONS_LOCK:
-                elapsed = time.monotonic() - _LAST_POLLINATIONS_TS if _LAST_POLLINATIONS_TS > 0 else 999.0
-                if elapsed < _POLLINATIONS_COOLDOWN_SEC:
-                    wait_rem = _POLLINATIONS_COOLDOWN_SEC - elapsed
-                    _cancellable_sleep(
-                        wait_rem,
-                        cancel_event=cancel_event,
-                        on_progress=on_progress,
-                        label_prefix="Chờ nhịp miễn phí Pollinations",
-                    )
+                now_ts = time.monotonic()
+                target_ts = (
+                    _LAST_POLLINATIONS_TS + _POLLINATIONS_COOLDOWN_SEC
+                    if _LAST_POLLINATIONS_TS > 0
+                    else now_ts
+                )
+                if target_ts > now_ts:
+                    wait_rem = target_ts - now_ts
+                    _LAST_POLLINATIONS_TS = target_ts
+                else:
+                    _LAST_POLLINATIONS_TS = now_ts
+
+            if wait_rem > 0.0:
+                _cancellable_sleep(
+                    wait_rem,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                    label_prefix="Chờ nhịp miễn phí Pollinations",
+                )
 
             try:
                 if on_progress:
                     on_progress("Đang vẽ ảnh (Pollinations)...")
-                resp = requests.get(
+                resp = self._session.get(
                     url,
                     params=params,
                     timeout=60,
-                    headers={"User-Agent": "GeminiVideoStudio/1.0"},
                 )
                 if resp.status_code == 200 and resp.content:
                     ctype = (resp.headers.get("content-type") or "").lower()
@@ -188,15 +201,20 @@ class PollinationsImageProvider(ImageProvider):
                         b"\x89PNG",
                     ):
                         with _POLLINATIONS_LOCK:
-                            _LAST_POLLINATIONS_TS = time.monotonic()
+                            _LAST_POLLINATIONS_TS = max(_LAST_POLLINATIONS_TS, time.monotonic())
                         return _save_validated_png(resp.content, output_path)
 
                 body_txt = resp.text[:300] if hasattr(resp, "text") else ""
                 last_err = RuntimeError(f"Pollinations HTTP {resp.status_code}: {body_txt}")
+                if resp.status_code in (400, 401, 403, 404):
+                    raise last_err
                 if resp.status_code in (402, 429) or resp.status_code >= 500:
                     wait_sec = _parse_retry_after_seconds(resp.status_code, body_txt, dict(resp.headers))
                     with _POLLINATIONS_LOCK:
-                        _LAST_POLLINATIONS_TS = time.monotonic()
+                        _LAST_POLLINATIONS_TS = max(
+                            _LAST_POLLINATIONS_TS,
+                            time.monotonic() + max(0.0, wait_sec - _POLLINATIONS_COOLDOWN_SEC),
+                        )
                     if attempt < 3:
                         _cancellable_sleep(
                             wait_sec,
@@ -352,6 +370,7 @@ class AIHordeImageProvider(ImageProvider):
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self._session = requests.Session()
 
     def generate_image(
         self,
@@ -406,7 +425,7 @@ class AIHordeImageProvider(ImageProvider):
                 "censor_nsfw": True,
                 "r2": True,
             }
-            sub = requests.post(
+            sub = self._session.post(
                 f"{self._API_BASE}/generate/async",
                 headers=headers,
                 json=payload,
@@ -426,7 +445,7 @@ class AIHordeImageProvider(ImageProvider):
 
         for _ in range(45):
             _cancellable_sleep(3.0, cancel_event=cancel_event)
-            chk = requests.get(f"{self._API_BASE}/generate/check/{job_id}", headers=headers, timeout=20)
+            chk = self._session.get(f"{self._API_BASE}/generate/check/{job_id}", headers=headers, timeout=20)
             if chk.status_code >= 400:
                 continue
             cdata = chk.json() or {}
@@ -441,7 +460,7 @@ class AIHordeImageProvider(ImageProvider):
         else:
             raise RuntimeError("AI Horde quá thời gian chờ (135s). Hãy thử lại hoặc chọn Pollinations AI.")
 
-        st = requests.get(f"{self._API_BASE}/generate/status/{job_id}", headers=headers, timeout=30)
+        st = self._session.get(f"{self._API_BASE}/generate/status/{job_id}", headers=headers, timeout=30)
         if st.status_code >= 400:
             raise RuntimeError(f"Không lấy được kết quả AI Horde ({st.status_code}).")
         gens = (st.json() or {}).get("generations") or []
@@ -450,7 +469,7 @@ class AIHordeImageProvider(ImageProvider):
 
         img_val = str(gens[0].get("img") or "")
         if img_val.startswith("http"):
-            dl = requests.get(img_val, timeout=45)
+            dl = self._session.get(img_val, timeout=45)
             if dl.status_code >= 400 or not dl.content:
                 raise RuntimeError(f"Không tải được ảnh từ AI Horde ({dl.status_code}).")
             return _save_validated_png(dl.content, output_path, target_size=target_size)
@@ -553,7 +572,18 @@ class AutoFallbackImageProvider(ImageProvider):
         msg = str(exc).lower()
         return any(
             token in msg
-            for token in ("429", "resource_exhausted", "limit: 0", "chưa có gemini api key", "quota")
+            for token in (
+                "429",
+                "404",
+                "503",
+                "504",
+                "resource_exhausted",
+                "limit: 0",
+                "chưa có gemini api key",
+                "quota",
+                "deadline",
+                "timed out",
+            )
         )
 
     def generate_image(
@@ -563,6 +593,7 @@ class AutoFallbackImageProvider(ImageProvider):
         aspect_ratio: str = "16:9",
         reference_images: Optional[list[str]] = None,
         negative_prompt: str = "",
+        seed: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> str:
@@ -574,17 +605,21 @@ class AutoFallbackImageProvider(ImageProvider):
                     aspect_ratio=aspect_ratio,
                     reference_images=reference_images,
                     negative_prompt=negative_prompt,
+                    seed=seed,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
                 )
             except Exception as exc:
                 if not self._is_quota_or_key_error(exc):
                     raise
-                logger.info("Gemini Image quota hit, falling back to Pollinations AI: %s", exc)
+                logger.info("Gemini Image unavailable, falling back to Pollinations AI: %s", exc)
         return self._free.generate_image(
             prompt=prompt,
             output_path=output_path,
             aspect_ratio=aspect_ratio,
             reference_images=reference_images,
             negative_prompt=negative_prompt,
+            seed=seed,
             cancel_event=cancel_event,
             on_progress=on_progress,
         )

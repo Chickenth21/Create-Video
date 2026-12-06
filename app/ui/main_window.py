@@ -30,6 +30,7 @@ from app.ui.panels.auto_edit_panel import AutoEditPanel
 from app.ui.panels.character_sync_panel import CharacterSyncPanel
 from app.ui.panels.image_to_video_panel import ImageToVideoPanel
 from app.ui.panels.location_sync_panel import LocationSyncPanel
+from app.ui.panels.music_remix_panel import MusicRemixPanel
 from app.ui.panels.results_panel import ResultsPanel
 from app.ui.panels.settings_panel import SettingsPanel
 from app.ui.panels.start_end_panel import StartEndPanel
@@ -132,6 +133,10 @@ class MainWindow(QMainWindow):
                 "Tạo TTS Tiếng Việt, dựng nháp Animatic, tối ưu Edit Plan JSON, Auto-Ducking BGM & xuất CapCut Draft",
             ),
             (
+                "Đổi thể loại Nhạc (Remix)",
+                "Phối lại bài hát sang thể loại mới qua Cloud API (Google Lyria / fal.ai / Suno) hoặc Local GPU / FFmpeg",
+            ),
+            (
                 "Văn bản → Video",
                 "Biến ý tưởng hoặc danh sách prompt thành video điện ảnh hàng loạt",
             ),
@@ -157,18 +162,19 @@ class MainWindow(QMainWindow):
             ),
             (
                 "Cài đặt Studio",
-                "Cấu hình Gemini API Key, Engine/Model video, ảnh, TTS, thư mục xuất và FFmpeg",
+                "Cấu hình Gemini API Key, Engine/Model video, ảnh, TTS, nhạc, thư mục xuất và FFmpeg",
             ),
         ]
 
         nav_items = [
             ("📖  Kịch bản && Phân cảnh", 0),
             ("✂️  Auto-Edit && Dựng phim", 1),
-            ("📝  Văn bản → Video", 2),
-            ("🖼  Ảnh → Video", 3),
-            ("🎞  Khung đầu / cuối", 4),
-            ("🧑  Đồng bộ nhân vật", 5),
-            ("🏛  Đồng bộ bối cảnh", 6),
+            ("🎵  Đổi thể loại Nhạc", 2),
+            ("📝  Văn bản → Video", 3),
+            ("🖼  Ảnh → Video", 4),
+            ("🎞  Khung đầu / cuối", 5),
+            ("🧑  Đồng bộ nhân vật", 6),
+            ("🏛  Đồng bộ bối cảnh", 7),
         ]
         for label, idx in nav_items:
             btn = self._make_nav_button(label, idx)
@@ -178,10 +184,10 @@ class MainWindow(QMainWindow):
         manage_lbl.setObjectName("NavSectionLabel")
         side_layout.addWidget(manage_lbl)
 
-        self.results_nav_btn = self._make_nav_button("🎬  Hàng đợi && Kết quả", 7)
+        self.results_nav_btn = self._make_nav_button("🎬  Hàng đợi && Kết quả", 8)
         side_layout.addWidget(self.results_nav_btn)
 
-        self.settings_nav_btn = self._make_nav_button("⚙  Cài đặt", 8)
+        self.settings_nav_btn = self._make_nav_button("⚙  Cài đặt", 9)
         side_layout.addWidget(self.settings_nav_btn)
 
         side_layout.addStretch()
@@ -242,6 +248,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.storyboard_panel = StoryboardPanel(self.config)
         self.auto_edit_panel = AutoEditPanel(self.config)
+        self.music_remix_panel = MusicRemixPanel(self.config)
         self.text_panel = TextToVideoPanel(self.config)
         self.image_panel = ImageToVideoPanel(self.config)
         self.start_end_panel = StartEndPanel(self.config)
@@ -252,6 +259,7 @@ class MainWindow(QMainWindow):
 
         self.stack.addWidget(self.storyboard_panel)
         self.stack.addWidget(self.auto_edit_panel)
+        self.stack.addWidget(self.music_remix_panel)
         self.stack.addWidget(self.text_panel)
         self.stack.addWidget(self.image_panel)
         self.stack.addWidget(self.start_end_panel)
@@ -288,6 +296,7 @@ class MainWindow(QMainWindow):
 
         self.char_panel.characters_updated.connect(self.storyboard_panel.refresh_character_hints)
         self.location_panel.locations_updated.connect(self.storyboard_panel.refresh_location_hints)
+        self.music_remix_panel.send_bgm_to_auto_edit.connect(self._on_send_bgm_to_auto_edit)
         self.queue_manager.shot_video_completed.connect(self._on_shot_video_completed)
 
         self.results_panel.send_frame_requested.connect(self._on_send_frame_requested)
@@ -351,6 +360,7 @@ class MainWindow(QMainWindow):
         self.queue_manager.update_config(new_config)
         self.storyboard_panel.update_config(new_config)
         self.auto_edit_panel.update_config(new_config)
+        self.music_remix_panel.update_config(new_config)
         self.text_panel.update_config(new_config)
         self.image_panel.update_config(new_config)
         self.start_end_panel.update_config(new_config)
@@ -363,16 +373,27 @@ class MainWindow(QMainWindow):
         self.auto_edit_panel.refresh_projects(select_project_id=project_id)
         self._switch_to_widget(self.auto_edit_panel)
 
+    def _on_send_bgm_to_auto_edit(self, audio_path: str) -> None:
+        self.auto_edit_panel.set_bgm_path(audio_path)
+        self._switch_to_widget(self.auto_edit_panel)
+
     def _on_shot_video_completed(self, project_id: str, shot_id: str, output_path: str) -> None:
         self.storyboard_panel.on_shot_video_completed(project_id, shot_id, output_path)
         self.auto_edit_panel.refresh_projects(select_project_id=project_id)
 
     def _refresh_header_badges(self) -> None:
         engine_label = "Interactions" if self.config.engine == "interactions" else "Veo"
-        self.engine_badge.setText(f"{engine_label} · {self.config.model}")
+        img_labels = {
+            "pollinations_free": f"Pollinations Free ({self.config.pollinations_model})",
+            "aihorde_free": "AI Horde Free",
+            "auto": "Auto (Gemini -> Free)",
+            "gemini": f"Gemini ({self.config.image_model})",
+        }
+        img_label = img_labels.get(self.config.image_provider, self.config.image_provider)
+        self.engine_badge.setText(f"{engine_label} · Ảnh: {img_label}")
         self.engine_badge.setToolTip(
             f"Video Engine: {engine_label} | Model: {self.config.model}\n"
-            f"Image Model: {self.config.image_model}"
+            f"Image Provider: {img_label}"
         )
 
         has_key = bool(get_effective_api_key(self.config))
@@ -418,6 +439,7 @@ class MainWindow(QMainWindow):
                 return
         self.storyboard_panel.stop_workers()
         self.auto_edit_panel.stop_workers()
+        self.music_remix_panel.stop_workers()
         self.char_panel.stop_workers()
         self.location_panel.stop_workers()
         self.queue_manager.shutdown()

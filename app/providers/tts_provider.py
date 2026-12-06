@@ -6,7 +6,10 @@ import asyncio
 import base64
 import logging
 import re
+import socket
 import subprocess
+import threading
+import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -227,6 +230,7 @@ class TTSProvider:
         voice_id: str = "",
         voice_rate: str = "+0%",
         emotion: str = "",
+        cancel_event: Optional[threading.Event] = None,
     ) -> TTSResult:
         """Generate speech audio for `text` using Edge-TTS or Gemini TTS."""
         cleaned = (text or "").strip()
@@ -240,7 +244,9 @@ class TTSProvider:
             voice_name = chosen_voice.split(":", 1)[1].strip() or "Charon"
             return self._synthesize_gemini(cleaned, output_dir, stem, voice_name, emotion)
 
-        return self._synthesize_edge(cleaned, output_dir, stem, chosen_voice, voice_rate or "+0%")
+        return self._synthesize_edge(
+            cleaned, output_dir, stem, chosen_voice, voice_rate or "+0%", cancel_event=cancel_event
+        )
 
     def _synthesize_edge(
         self,
@@ -249,8 +255,10 @@ class TTSProvider:
         stem: str,
         voice_id: str,
         voice_rate: str,
+        cancel_event: Optional[threading.Event] = None,
     ) -> TTSResult:
         try:
+            import aiohttp
             import edge_tts
         except ImportError as exc:
             raise RuntimeError(
@@ -263,26 +271,71 @@ class TTSProvider:
             rate_str = "+0%"
 
         async def _run() -> tuple[bytes, list[tuple[float, float, str]]]:
-            communicate = edge_tts.Communicate(text=text, voice=voice_id, rate=rate_str)
-            audio_chunks = bytearray()
-            boundaries: list[tuple[float, float, str]] = []
-            async for chunk in communicate.stream():
-                ctype = chunk.get("type")
-                if ctype == "audio":
-                    data = chunk.get("data")
-                    if data:
-                        audio_chunks.extend(data)
-                elif ctype in ("WordBoundary", "SentenceBoundary"):
-                    offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
-                    dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
-                    word = str(chunk.get("text") or "").strip()
-                    if word:
-                        boundaries.append((offset_s, offset_s + max(0.08, dur_s), word))
-            return bytes(audio_chunks), boundaries
+            # Force IPv4 & disable keep-alive reuse to prevent Windows WinError 64 / IPv6 drops
+            connector = aiohttp.TCPConnector(family=socket.AF_INET, force_close=True)
+            try:
+                communicate = edge_tts.Communicate(
+                    text=text,
+                    voice=voice_id,
+                    rate=rate_str,
+                    connector=connector,
+                    connect_timeout=15,
+                    receive_timeout=60,
+                    max_retries=2,
+                    retry_delay=1.5,
+                )
+                audio_chunks = bytearray()
+                boundaries: list[tuple[float, float, str]] = []
+                async for chunk in communicate.stream():
+                    ctype = chunk.get("type")
+                    if ctype == "audio":
+                        data = chunk.get("data")
+                        if data:
+                            audio_chunks.extend(data)
+                    elif ctype in ("WordBoundary", "SentenceBoundary"):
+                        offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
+                        dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
+                        word = str(chunk.get("text") or "").strip()
+                        if word:
+                            boundaries.append((offset_s, offset_s + max(0.08, dur_s), word))
+                return bytes(audio_chunks), boundaries
+            finally:
+                await connector.close()
 
-        audio_bytes, boundaries = asyncio.run(_run())
-        if not audio_bytes:
-            raise RuntimeError(f"Edge-TTS không trả về dữ liệu âm thanh cho giọng '{voice_id}'.")
+        max_attempts = 4
+        audio_bytes = b""
+        boundaries: list[tuple[float, float, str]] = []
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tạo giọng đọc.")
+            try:
+                audio_bytes, boundaries = asyncio.run(_run())
+                if audio_bytes:
+                    break
+                raise RuntimeError(
+                    f"Edge-TTS không trả về dữ liệu âm thanh cho giọng '{voice_id}'."
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= max_attempts - 1:
+                    raise
+                delay = min(6.0, 1.5 * (2 ** attempt))
+                logger.warning(
+                    "Edge-TTS attempt %d/%d failed (%s); retrying in %.1fs",
+                    attempt + 1,
+                    max_attempts,
+                    exc,
+                    delay,
+                )
+                if cancel_event:
+                    if cancel_event.wait(delay):
+                        raise RuntimeError("Đã hủy tạo giọng đọc.") from exc
+                else:
+                    time.sleep(delay)
+
+        if not audio_bytes and last_exc is not None:
+            raise last_exc
 
         out_mp3.write_bytes(audio_bytes)
         duration = probe_audio_duration(out_mp3, self.config)

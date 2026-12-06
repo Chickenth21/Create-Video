@@ -8,7 +8,7 @@
 
 1. **Kịch bản & Phân cảnh (`Storyboard`):**
    - AI Đạo diễn tự tách ý tưởng thành danh sách cảnh, trích xuất nhân vật & bối cảnh, viết prompt Keyframe/Motion tiếng Anh và lời thoại tiếng Việt.
-   - Vẽ Keyframe hàng loạt theo nhân vật & bối cảnh tham chiếu, sau đó đẩy render video hàng loạt.
+   - Vẽ Keyframe hàng loạt theo nhân vật & bối cảnh tham chiếu bằng **Pollinations AI / AI Horde (miễn phí, không cần Billing)** hoặc **Google Gemini Image** (có chế độ tự động chuyển sang miễn phí khi gặp 429).
 2. **Văn bản → Video (`Text-to-Video`):**
    - Nhập 1 hoặc hàng loạt prompt (mỗi dòng 1 video), hoặc nhập từ file `.txt` / `.csv`.
    - Nút **✨ Tối ưu Prompt (Gemini)** biến ý tưởng ngắn thành prompt điện ảnh chi tiết.
@@ -23,7 +23,10 @@
    - **TTS dẫn nhịp & Auto-Ducking:** Tạo giọng đọc tiếng Việt bằng **Edge-TTS** (miễn phí) hoặc **Gemini TTS**, tự khớp thời lượng cảnh theo lời thoại, trộn nhạc nền có Auto-Ducking, gắn phụ đề `.ass`/`.srt`, vẽ khung **HUD Hệ thống** và chuyển cảnh `cut / fade / dissolve` bằng FFmpeg.
    - **Edit Plan JSON & AI Biên tập:** Tách kế hoạch dựng ra `timeline.json`, hỗ trợ Gemini AI tối ưu nhịp cắt & chuyển cảnh trước khi xuất file.
    - **Xuất sang CapCut Draft:** Tạo thư mục project CapCut/Jianying (`draft_content.json` + `draft_meta_info.json` + `Resources/`) với đủ track Video, TTS, BGM, Phụ đề và HUD.
-7. **Hàng đợi, Chỉnh sửa nối tiếp & FFmpeg:**
+7. **Đổi thể loại Nhạc / Remix (`Music Remix` — Cloud API & Local GPU):**
+   - **Cloud API:** Hỗ trợ **Google Lyria** (dùng chung Gemini API Key / gói Ultra, kèm chế độ Hybrid giữ giọng gốc), **fal.ai ACE-Step Audio-to-Audio**, và **Suno API** (tách biệt tài khoản ngoài).
+   - **Local GPU / Offline:** Hỗ trợ **FFmpeg DSP Remix** tức thì (0GB VRAM) và **Local AI** (Demucs tách Vocal + MusicGen-Small / ACE-Step CLI tạo beat mới + FFmpeg trộn), gửi thẳng sang làm nhạc nền Auto-Edit.
+8. **Hàng đợi, Chỉnh sửa nối tiếp & FFmpeg:**
    - Chạy đa luồng song song, tự động lưu lịch sử, chạy lại tác vụ lỗi, sửa/nối cảnh qua `previous_interaction_id`, trích frame cuối và ghép video.
 
 ---
@@ -53,9 +56,10 @@ Create-Video/
     │   ├── ffmpeg_service.py      # Ghép video & trích frame cuối
     │   ├── ai_edit_planner.py     # Gemini AI tối ưu nhịp & chuyển cảnh trên timeline.json
     │   ├── auto_edit_service.py   # Render Animatic/Final MP4, Ken Burns, HUD, ASS/SRT, Ducking
-    │   └── capcut_export_service.py   # Xuất project sang CapCut / Jianying Draft
+    │   ├── capcut_export_service.py   # Xuất project sang CapCut / Jianying Draft
+    │   └── music_remix_service.py     # Đổi thể loại nhạc (Lyria, fal.ai, Suno, Demucs/FFmpeg)
     └── ui/
-        ├── main_window.py         # Cửa sổ chính & điều phối 9 tab
+        ├── main_window.py         # Cửa sổ chính & điều phối 10 tab
         ├── panels/                # Các màn hình chức năng
         └── widgets/               # Các widget dùng chung (ImageDropBox, FlowLayout, ...)
 ```

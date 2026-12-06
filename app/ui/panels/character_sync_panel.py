@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -33,11 +34,11 @@ from PySide6.QtWidgets import (
 from app.config import ASSETS_DIR, AppConfig, get_effective_api_key
 from app.models import CharacterProfile, VideoMode, VideoTask, load_characters, save_characters
 from app.providers.base import DEFAULT_VIETNAMESE_VOICES, STYLE_PRESETS
-from app.providers.gemini_image_provider import GeminiImageProvider
+from app.providers.free_image_provider import create_image_provider
+from app.ui.panels.zoomable_image_dialog import ZoomableImageDialog
 from app.ui.widgets.elided_label import ElidedLabel
 from app.ui.widgets.flow_layout import FlowLayout
 from app.ui.widgets.image_drop_box import IMAGE_FILTER
-from app.ui.widgets.image_preview_dialog import ImagePreviewDialog
 from app.ui.widgets.video_options_bar import VideoOptionsBar
 
 
@@ -71,7 +72,7 @@ class _CharacterSheetWorker(QThread):
 
     def run(self) -> None:
         try:
-            provider = GeminiImageProvider(self._config)
+            provider = create_image_provider(self._config)
             paths = provider.generate_character_views(
                 character_name=self._name,
                 description=self._description,
@@ -99,6 +100,7 @@ class CharacterSyncPanel(QWidget):
         self._current_profile_id: Optional[str] = None
         self._active_checkboxes: dict[str, QCheckBox] = {}
         self._sheet_worker: Optional[_CharacterSheetWorker] = None
+        self._last_preview_ts: float = 0.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -141,7 +143,7 @@ class CharacterSyncPanel(QWidget):
         action_row.setContentsMargins(14, 10, 14, 10)
         action_row.setSpacing(10)
 
-        hint = ElidedLabel("Hồ sơ nhân vật lưu tại data/characters.json · Nhấp đúp ảnh tham chiếu để phóng to")
+        hint = ElidedLabel("Hồ sơ nhân vật lưu tại data/characters.json · Bấm vào ảnh để xem lớn & phóng to")
         hint.setObjectName("MutedLabel")
         action_row.addWidget(hint, 1)
 
@@ -256,15 +258,22 @@ class CharacterSyncPanel(QWidget):
         self.rm_ref_btn.setCursor(Qt.PointingHandCursor)
         self.rm_ref_btn.clicked.connect(self._remove_ref_image)
 
+        self.zoom_ref_btn = QPushButton("🔍 Xem lớn")
+        self.zoom_ref_btn.setProperty("compact", True)
+        self.zoom_ref_btn.setCursor(Qt.PointingHandCursor)
+        self.zoom_ref_btn.clicked.connect(self._zoom_selected_or_first_ref)
+
         ref_header.addWidget(self.gen_sheet_btn)
+        ref_header.addWidget(self.zoom_ref_btn)
         ref_header.addWidget(self.add_ref_btn)
         ref_header.addWidget(self.rm_ref_btn)
         layout.addWidget(ref_header_wrap)
 
         self.ref_list = QListWidget()
-        self.ref_list.setIconSize(QSize(44, 44))
-        self.ref_list.setSpacing(3)
-        self.ref_list.setMinimumHeight(68)
+        self.ref_list.setIconSize(QSize(84, 84))
+        self.ref_list.setSpacing(4)
+        self.ref_list.setMinimumHeight(115)
+        self.ref_list.itemClicked.connect(self._preview_ref_item)
         self.ref_list.itemDoubleClicked.connect(self._preview_ref_item)
         layout.addWidget(self.ref_list, 1)
 
@@ -423,17 +432,40 @@ class CharacterSyncPanel(QWidget):
     def _add_ref_item(self, path: str) -> None:
         item = QListWidgetItem(Path(path).name)
         item.setData(Qt.UserRole, path)
-        item.setToolTip(f"{path}\n(Nhấp đúp để xem lớn)")
+        item.setToolTip(f"{path}\n(Bấm vào ảnh để xem lớn & phóng to)")
         pix = QPixmap(path)
         if not pix.isNull():
-            item.setIcon(QIcon(pix.scaled(40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+            item.setIcon(QIcon(pix.scaled(84, 84, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
         self.ref_list.addItem(item)
 
+    def _all_ref_paths(self) -> list[str]:
+        return [
+            str(self.ref_list.item(i).data(Qt.UserRole) or "")
+            for i in range(self.ref_list.count())
+            if self.ref_list.item(i).data(Qt.UserRole)
+        ]
+
     def _preview_ref_item(self, item: QListWidgetItem) -> None:
+        now = time.monotonic()
+        if now - self._last_preview_ts < 0.45:
+            return
         path = str(item.data(Qt.UserRole) or "")
         if path and Path(path).is_file():
-            dlg = ImagePreviewDialog(path, title="Ảnh tham chiếu nhân vật", parent=self)
+            self._last_preview_ts = now
+            dlg = ZoomableImageDialog(
+                path,
+                title="Ảnh tham chiếu nhân vật",
+                image_paths=self._all_ref_paths(),
+                parent=self,
+            )
             dlg.exec()
+
+    def _zoom_selected_or_first_ref(self) -> None:
+        items = self.ref_list.selectedItems()
+        item = items[0] if items else (self.ref_list.item(0) if self.ref_list.count() > 0 else None)
+        if item is not None:
+            self._last_preview_ts = 0.0
+            self._preview_ref_item(item)
 
     def _add_ref_images(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -505,7 +537,7 @@ class CharacterSyncPanel(QWidget):
     def _generate_4_views(self) -> None:
         if self._sheet_worker is not None and self._sheet_worker.isRunning():
             return
-        if not get_effective_api_key(self.config):
+        if self.config.image_provider == "gemini" and not get_effective_api_key(self.config):
             QMessageBox.warning(
                 self, "Chưa có API Key", "Vui lòng nhập Gemini API Key trong tab ⚙ Cài đặt trước."
             )

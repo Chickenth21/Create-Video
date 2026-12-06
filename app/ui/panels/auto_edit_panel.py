@@ -117,10 +117,15 @@ class _BatchTTSWorker(QThread):
                     voice_id=voice_id,
                     voice_rate=voice_rate,
                     emotion=emotion,
+                    cancel_event=self.cancel_event,
                 )
                 self.shot_tts_done.emit(shot_id, res.audio_path, res.duration_seconds, res.segments)
             except Exception as exc:
                 self.shot_tts_error.emit(shot_id, str(exc))
+
+            if idx < total and self.cancel_event.wait(0.6):
+                self.finished_all.emit(True)
+                return
 
         self.finished_all.emit(self.cancel_event.is_set())
 
@@ -865,6 +870,15 @@ class AutoEditPanel(QWidget):
         self.bgm_edit.clear()
         self._timeline.bgm_path = ""
         self._on_mastering_changed()
+
+    def set_bgm_path(self, path: str) -> None:
+        """Set background music file externally (e.g., from MusicRemixPanel)."""
+        if not path or not Path(path).is_file():
+            return
+        self.bgm_edit.setText(path)
+        self._timeline.bgm_path = path
+        self._on_mastering_changed()
+        self._append_log(f"Đã nhận nhạc nền từ tab Đổi thể loại Nhạc: {Path(path).name}")
 
     def _sync_json_editor_from_timeline(self) -> None:
         self.json_edit.setPlainText(self._timeline.to_json())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -32,11 +33,11 @@ from PySide6.QtWidgets import (
 from app.config import ASSETS_DIR, AppConfig, get_effective_api_key
 from app.models import LocationProfile, load_locations, save_locations
 from app.providers.base import STYLE_PRESETS
-from app.providers.gemini_image_provider import GeminiImageProvider
+from app.providers.free_image_provider import create_image_provider
+from app.ui.panels.zoomable_image_dialog import ZoomableImageDialog
 from app.ui.widgets.elided_label import ElidedLabel
 from app.ui.widgets.flow_layout import FlowLayout
 from app.ui.widgets.image_drop_box import IMAGE_FILTER
-from app.ui.widgets.image_preview_dialog import ImagePreviewDialog
 
 
 class _LocationSheetWorker(QThread):
@@ -69,7 +70,7 @@ class _LocationSheetWorker(QThread):
 
     def run(self) -> None:
         try:
-            provider = GeminiImageProvider(self._config)
+            provider = create_image_provider(self._config)
             paths = provider.generate_location_views(
                 location_name=self._name,
                 description=self._description,
@@ -95,6 +96,7 @@ class LocationSyncPanel(QWidget):
         self.profiles: list[LocationProfile] = load_locations()
         self._current_profile_id: Optional[str] = None
         self._sheet_worker: Optional[_LocationSheetWorker] = None
+        self._last_preview_ts: float = 0.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -234,8 +236,14 @@ class LocationSyncPanel(QWidget):
         self.rm_ref_btn.setCursor(Qt.PointingHandCursor)
         self.rm_ref_btn.clicked.connect(self._remove_ref_image)
 
+        self.zoom_ref_btn = QPushButton("🔍 Xem lớn")
+        self.zoom_ref_btn.setProperty("compact", True)
+        self.zoom_ref_btn.setCursor(Qt.PointingHandCursor)
+        self.zoom_ref_btn.clicked.connect(self._zoom_selected_or_first_ref)
+
         tools.addWidget(self.gen_views_btn)
         tools.addWidget(self.stop_btn)
+        tools.addWidget(self.zoom_ref_btn)
         tools.addWidget(self.add_ref_btn)
         tools.addWidget(self.rm_ref_btn)
         layout.addWidget(tools_wrap)
@@ -245,15 +253,16 @@ class LocationSyncPanel(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
 
         self.ref_list = QListWidget()
-        self.ref_list.setIconSize(QSize(96, 54))
-        self.ref_list.setSpacing(4)
+        self.ref_list.setIconSize(QSize(144, 81))
+        self.ref_list.setSpacing(6)
+        self.ref_list.itemClicked.connect(self._preview_ref_item)
         self.ref_list.itemDoubleClicked.connect(self._preview_ref_item)
         scroll.setWidget(self.ref_list)
         layout.addWidget(scroll, 1)
 
         tip = QLabel(
             "Mẹo: Vẽ trước 2 góc bối cảnh không có người giúp AI giữ nguyên kiến trúc, màu ánh sáng "
-            "khi dựng nhiều cảnh tại cùng 1 địa điểm. Nhấp đúp ảnh để phóng to."
+            "khi dựng nhiều cảnh tại cùng 1 địa điểm. Bấm vào ảnh để xem lớn & phóng to."
         )
         tip.setObjectName("MutedLabel")
         tip.setWordWrap(True)
@@ -337,16 +346,39 @@ class LocationSyncPanel(QWidget):
     def _add_ref_item(self, path: str) -> None:
         item = QListWidgetItem(Path(path).name)
         item.setData(Qt.UserRole, path)
-        item.setToolTip(f"{path}\n(Nhấp đúp để phóng to)")
+        item.setToolTip(f"{path}\n(Bấm vào ảnh để xem lớn & phóng to)")
         pix = QPixmap(path)
         if not pix.isNull():
-            item.setIcon(QIcon(pix.scaled(96, 54, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+            item.setIcon(QIcon(pix.scaled(144, 81, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
         self.ref_list.addItem(item)
 
+    def _all_ref_paths(self) -> list[str]:
+        return [
+            str(self.ref_list.item(i).data(Qt.UserRole) or "")
+            for i in range(self.ref_list.count())
+            if self.ref_list.item(i).data(Qt.UserRole)
+        ]
+
     def _preview_ref_item(self, item: QListWidgetItem) -> None:
+        now = time.monotonic()
+        if now - self._last_preview_ts < 0.45:
+            return
         path = str(item.data(Qt.UserRole) or "")
         if path and Path(path).is_file():
-            ImagePreviewDialog(path, title="Ảnh tham chiếu bối cảnh", parent=self).exec()
+            self._last_preview_ts = now
+            ZoomableImageDialog(
+                path,
+                title="Ảnh tham chiếu bối cảnh",
+                image_paths=self._all_ref_paths(),
+                parent=self,
+            ).exec()
+
+    def _zoom_selected_or_first_ref(self) -> None:
+        items = self.ref_list.selectedItems()
+        item = items[0] if items else (self.ref_list.item(0) if self.ref_list.count() > 0 else None)
+        if item is not None:
+            self._last_preview_ts = 0.0
+            self._preview_ref_item(item)
 
     def _add_ref_images(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -418,7 +450,7 @@ class LocationSyncPanel(QWidget):
     def _generate_2_views(self) -> None:
         if self._sheet_worker is not None and self._sheet_worker.isRunning():
             return
-        if not get_effective_api_key(self.config):
+        if self.config.image_provider == "gemini" and not get_effective_api_key(self.config):
             QMessageBox.warning(
                 self, "Chưa có API Key", "Vui lòng nhập Gemini API Key trong tab ⚙ Cài đặt trước."
             )

@@ -30,3 +30,7 @@ bin/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Local ComfyUI runtime & downloaded models
+tools/comfyui/runtime/
+*.7z

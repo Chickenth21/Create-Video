@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -53,12 +54,12 @@ from app.models import (
     save_locations,
 )
 from app.providers.base import STYLE_PRESETS, get_style_preset
-from app.providers.gemini_image_provider import GeminiImageProvider
+from app.providers.free_image_provider import create_image_provider
 from app.providers.gemini_script_provider import GeminiScriptProvider
+from app.ui.panels.zoomable_image_dialog import ZoomableImageDialog
 from app.ui.widgets.async_worker import AsyncCallThread
 from app.ui.widgets.flow_layout import FlowLayout
 from app.ui.widgets.image_drop_box import IMAGE_FILTER
-from app.ui.widgets.image_preview_dialog import ImagePreviewDialog
 
 SHOT_STATUS_BADGES = {
     "draft": ("Nháp", "#1E293B", "#CBD5E1"),
@@ -80,7 +81,7 @@ SAMPLE_PREMISE = (
 class _BatchKeyframeWorker(QThread):
     """Sequentially generates storyboard keyframe PNGs for selected shots."""
 
-    progress_changed = Signal(int, int, str)  # current_idx, total, shot_id
+    progress_changed = Signal(int, int, str)  # current_idx, total, status_text
     shot_done = Signal(str, str)  # shot_id, image_path
     shot_error = Signal(str, str)  # shot_id, error_message
     batch_finished = Signal(bool)  # cancelled
@@ -135,7 +136,7 @@ class _BatchKeyframeWorker(QThread):
         return combined_refs, "; ".join(extra_descs), loc_desc
 
     def run(self) -> None:
-        provider = GeminiImageProvider(self._config)
+        provider = create_image_provider(self._config)
         preset = get_style_preset(self._style_preset_id)
         kf_dir = get_project_keyframes_dir(self._project_id)
         total = len(self._shots)
@@ -159,18 +160,35 @@ class _BatchKeyframeWorker(QThread):
 
             out_file = kf_dir / f"shot_{shot.index:03d}_{shot.id}.png"
             try:
-                saved = provider.generate_image(
-                    prompt=full_prompt,
-                    output_path=out_file,
-                    aspect_ratio=self._aspect_ratio,
-                    reference_images=refs,
-                    negative_prompt=preset.negative_prompt,
-                )
+                gen_kwargs: dict = {
+                    "prompt": full_prompt,
+                    "output_path": out_file,
+                    "aspect_ratio": self._aspect_ratio,
+                    "reference_images": refs,
+                    "negative_prompt": preset.negative_prompt,
+                }
+                if hasattr(provider, "generate_image") and not type(provider).__name__.startswith("Gemini"):
+                    gen_kwargs["cancel_event"] = self.cancel_event
+                    gen_kwargs["on_progress"] = lambda msg, idx=i, tot=total: self.progress_changed.emit(
+                        idx, tot, msg
+                    )
+                saved = provider.generate_image(**gen_kwargs)
                 self.shot_done.emit(shot.id, saved)
             except Exception as exc:
                 self.shot_error.emit(shot.id, str(exc))
 
         self.batch_finished.emit(self.cancel_event.is_set())
+
+
+class _ClickablePreviewLabel(QLabel):
+    """Clickable QLabel emitting clicked on left-click for instant zoom preview."""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 
 class StoryboardPanel(QWidget):
@@ -194,6 +212,7 @@ class StoryboardPanel(QWidget):
         self._script_worker: Optional[AsyncCallThread] = None
         self._kf_worker: Optional[_BatchKeyframeWorker] = None
         self._preview_pixmap: Optional[QPixmap] = None
+        self._last_preview_ts: float = 0.0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -429,7 +448,7 @@ class StoryboardPanel(QWidget):
         hdr.setSectionResizeMode(0, QHeaderView.Fixed)
         self.shot_table.setColumnWidth(0, 32)
         hdr.setSectionResizeMode(1, QHeaderView.Fixed)
-        self.shot_table.setColumnWidth(1, 72)
+        self.shot_table.setColumnWidth(1, 96)
         hdr.setSectionResizeMode(2, QHeaderView.Interactive)
         self.shot_table.setColumnWidth(2, 118)
         hdr.setSectionResizeMode(3, QHeaderView.Stretch)
@@ -439,14 +458,15 @@ class StoryboardPanel(QWidget):
         self.shot_table.setColumnWidth(5, 98)
         self.shot_table.setTextElideMode(Qt.ElideRight)
         self.shot_table.verticalHeader().setVisible(False)
-        self.shot_table.verticalHeader().setDefaultSectionSize(48)
-        self.shot_table.setIconSize(QSize(64, 36))
+        self.shot_table.verticalHeader().setDefaultSectionSize(58)
+        self.shot_table.setIconSize(QSize(88, 50))
         self.shot_table.setAlternatingRowColors(True)
         self.shot_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.shot_table.setSelectionMode(QTableWidget.SingleSelection)
         self.shot_table.setShowGrid(False)
         self.shot_table.currentCellChanged.connect(self._on_shot_row_changed)
-        self.shot_table.cellDoubleClicked.connect(self._on_shot_cell_double_clicked)
+        self.shot_table.cellClicked.connect(self._on_shot_cell_clicked)
+        self.shot_table.cellDoubleClicked.connect(self._on_shot_cell_clicked)
         splitter.addWidget(self.shot_table)
 
         # Right inspector inside QScrollArea
@@ -460,15 +480,18 @@ class StoryboardPanel(QWidget):
         insp = QVBoxLayout(insp_box)
         insp.setSpacing(8)
 
-        self.kf_preview = QLabel("Chưa có ảnh Keyframe\n(Bấm 'Vẽ Keyframe' hoặc chọn ảnh tay)")
+        self.kf_preview = _ClickablePreviewLabel("Chưa có ảnh Keyframe\n(Bấm 'Vẽ Keyframe' hoặc chọn ảnh tay)")
         self.kf_preview.setAlignment(Qt.AlignCenter)
         self.kf_preview.setWordWrap(True)
-        self.kf_preview.setMinimumHeight(130)
-        self.kf_preview.setMaximumHeight(175)
+        self.kf_preview.setMinimumHeight(160)
+        self.kf_preview.setMaximumHeight(225)
         self.kf_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.kf_preview.setCursor(Qt.PointingHandCursor)
+        self.kf_preview.setToolTip("Bấm vào ảnh để xem lớn & phóng to")
         self.kf_preview.setStyleSheet(
             "background-color: #090C12; border: 1px dashed #334155; border-radius: 10px; color: #64748B;"
         )
+        self.kf_preview.clicked.connect(self._zoom_selected_keyframe)
         insp.addWidget(self.kf_preview)
 
         kf_btns_wrap = QWidget()
@@ -938,7 +961,8 @@ class StoryboardPanel(QWidget):
         if shot.keyframe_path and Path(shot.keyframe_path).is_file():
             pix = QPixmap(shot.keyframe_path)
             if not pix.isNull():
-                thumb_item.setIcon(QIcon(pix.scaled(64, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+                thumb_item.setIcon(QIcon(pix.scaled(88, 50, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+                thumb_item.setToolTip("Bấm vào ảnh để xem lớn & phóng to")
         else:
             thumb_item.setText("—")
             thumb_item.setTextAlignment(Qt.AlignCenter)
@@ -1003,12 +1027,26 @@ class StoryboardPanel(QWidget):
         else:
             self._clear_inspector()
 
-    def _on_shot_cell_double_clicked(self, row: int, col: int) -> None:
+    def _all_keyframe_paths(self) -> list[str]:
+        return [
+            s.keyframe_path
+            for s in self._project.shots
+            if s.keyframe_path and Path(s.keyframe_path).is_file()
+        ]
+
+    def _on_shot_cell_clicked(self, row: int, col: int) -> None:
         if col == 1 and 0 <= row < len(self._project.shots):
+            now = time.monotonic()
+            if now - self._last_preview_ts < 0.45:
+                return
             shot = self._project.shots[row]
             if shot.keyframe_path and Path(shot.keyframe_path).is_file():
-                ImagePreviewDialog(
-                    shot.keyframe_path, title=f"Keyframe Cảnh #{shot.index}", parent=self
+                self._last_preview_ts = now
+                ZoomableImageDialog(
+                    shot.keyframe_path,
+                    title=f"Keyframe Cảnh #{shot.index}",
+                    image_paths=self._all_keyframe_paths(),
+                    parent=self,
                 ).exec()
 
     def _clear_inspector(self) -> None:
@@ -1145,14 +1183,18 @@ class StoryboardPanel(QWidget):
     def _zoom_selected_keyframe(self) -> None:
         shot = self._current_shot()
         if shot and shot.keyframe_path and Path(shot.keyframe_path).is_file():
-            ImagePreviewDialog(
-                shot.keyframe_path, title=f"Keyframe Cảnh #{shot.index}", parent=self
+            self._last_preview_ts = time.monotonic()
+            ZoomableImageDialog(
+                shot.keyframe_path,
+                title=f"Keyframe Cảnh #{shot.index}",
+                image_paths=self._all_keyframe_paths(),
+                parent=self,
             ).exec()
 
     def _start_keyframe_batch(self, shots: list[StoryboardShot]) -> None:
         if self._kf_worker is not None and self._kf_worker.isRunning():
             return
-        if not get_effective_api_key(self.config):
+        if self.config.image_provider == "gemini" and not get_effective_api_key(self.config):
             QMessageBox.warning(
                 self, "Chưa có API Key", "Vui lòng nhập Gemini API Key trong tab ⚙ Cài đặt trước."
             )
@@ -1178,7 +1220,9 @@ class StoryboardPanel(QWidget):
             parent=self,
         )
         self._kf_worker.progress_changed.connect(
-            lambda cur, tot, _sid: self.draw_all_btn.setText(f"⏳ Đang vẽ {cur}/{tot}...")
+            lambda cur, tot, msg: self.draw_all_btn.setText(
+                f"⏳ {cur}/{tot} · {msg}" if msg and len(msg) > 8 else f"⏳ Đang vẽ {cur}/{tot}..."
+            )
         )
         self._kf_worker.shot_done.connect(self._on_kf_shot_done)
         self._kf_worker.shot_error.connect(self._on_kf_shot_err)

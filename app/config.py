@@ -27,10 +27,22 @@ class AppConfig:
     api_key: str = ""
     engine: str = "interactions"  # "interactions" | "veo"
     model: str = "gemini-omni-1.2-flash"
+    image_provider: str = "pollinations_free"  # "comfyui_free" | "pollinations_free" | "aihorde_free" | "auto" | "gemini"
     image_model: str = "gemini-3.1-flash-image"
+    pollinations_model: str = "flux"
+    comfyui_url: str = "http://127.0.0.1:8188"
+    comfyui_checkpoint: str = ""
+    comfyui_steps: int = 24
+    comfyui_cfg: float = 6.5
+    comfyui_ipadapter_weight: float = 0.50
     prompt_helper_model: str = "gemini-3.5-flash"
     tts_model: str = "gemini-2.5-flash-preview-tts"
     default_voice_id: str = "vi-VN-NamMinhNeural"
+    music_model: str = "lyria-3-clip-preview"
+    fal_api_key: str = ""
+    suno_api_base: str = ""
+    suno_api_key: str = ""
+    local_acestep_cmd: str = ""
     default_style_preset: str = "donghua_3d"
     output_dir: str = str(DEFAULT_OUTPUT_DIR)
     ffmpeg_path: str = ""
@@ -63,6 +75,9 @@ def load_config() -> AppConfig:
         cfg = AppConfig(**merged)
         cfg.max_concurrent = max(1, min(5, int(cfg.max_concurrent)))
         cfg.poll_interval = max(3, min(60, int(cfg.poll_interval)))
+        cfg.comfyui_steps = max(10, min(60, int(cfg.comfyui_steps)))
+        cfg.comfyui_cfg = max(1.0, min(15.0, float(cfg.comfyui_cfg)))
+        cfg.comfyui_ipadapter_weight = max(0.0, min(1.0, float(cfg.comfyui_ipadapter_weight)))
         cfg.ensure_dirs()
         return cfg
     except Exception:

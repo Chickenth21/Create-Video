@@ -320,6 +320,44 @@ def probe_media_duration(media_path: str, config: AppConfig) -> float:
     return 0.0
 
 
+def _probe_video_duration(media_path: str, config: AppConfig) -> float:
+    """Probe the exact encoded video stream duration in seconds."""
+    if not media_path or not Path(media_path).is_file():
+        return 0.0
+
+    ffprobe = resolve_ffprobe_path(config)
+    if ffprobe:
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    media_path,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            val_str = (res.stdout or "").strip()
+            if res.returncode == 0 and val_str and val_str.upper() != "N/A":
+                val = float(val_str)
+                if val > 0:
+                    return round(val, 6)
+        except Exception:
+            pass
+
+    return probe_media_duration(media_path, config)
+
+
 def _media_has_audio(media_path: str, config: AppConfig) -> bool:
     ffprobe = resolve_ffprobe_path(config)
     if ffprobe:
@@ -492,15 +530,20 @@ class AutoEditService:
     ) -> tuple[bool, str]:
         w, h, fps = timeline.width, timeline.height, timeline.fps
         dur = max(1.0, float(clip.duration or 4.0))
+        frames = max(fps, int(round(dur * fps)))
+        exact_dur = frames / float(fps)
 
         cmd: list[str] = [ffmpeg, "-y"]
         v_filters: list[str] = []
 
         if clip.source_type == "keyframe":
-            cmd.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", clip.media_path])
-            frames = max(24, int(round(dur * fps)))
             up_w, up_h = w * 2, h * 2
             kb = clip.ken_burns if clip.ken_burns in ("none", "zoom_in", "zoom_out", "pan_left", "pan_right") else "zoom_in"
+            if kb == "none":
+                cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", clip.media_path])
+            else:
+                # Single image input avoids re-reading looped frames; zoompan emits exact `frames` frames
+                cmd.extend(["-i", clip.media_path])
 
             v_filters.append(
                 f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,crop={up_w}:{up_h}"
@@ -533,14 +576,14 @@ class AutoEditService:
                 v_filters.append(
                     f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}"
                 )
-            v_filters.append("setsar=1,format=yuv420p")
+            v_filters.append(f"fps={fps},setsar=1,setpts=PTS-STARTPTS,format=yuv420p")
         else:
             if clip.trim_start > 0:
                 cmd.extend(["-ss", f"{clip.trim_start:.3f}"])
             cmd.extend(["-i", clip.media_path])
 
             actual_dur = probe_media_duration(clip.media_path, self.config)
-            effective_src = max(0.5, actual_dur - clip.trim_start - clip.trim_end) if actual_dur > 0 else dur
+            effective_src = max(0.5, actual_dur - clip.trim_start - clip.trim_end) if actual_dur > 0 else exact_dur
             speed = max(0.5, min(2.0, float(clip.speed or 1.0)))
             played_src = effective_src / speed
 
@@ -549,10 +592,10 @@ class AutoEditService:
             v_filters.append(
                 f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},setsar=1"
             )
-            if played_src < dur - 0.05:
-                pad_d = round(dur - played_src + 0.1, 3)
+            if played_src < exact_dur - 0.05:
+                pad_d = round(exact_dur - played_src + 0.1, 3)
                 v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_d:.3f}")
-            v_filters.append("format=yuv420p")
+            v_filters.append(f"fps={fps},setpts=PTS-STARTPTS,format=yuv420p")
 
         has_tts = bool(clip.audio_path and Path(clip.audio_path).is_file())
         has_src_audio = (
@@ -567,7 +610,7 @@ class AutoEditService:
         if timeline.burn_hud and clip.hud_text.strip():
             hud_png = work_dir / f"hud_{idx:03d}.png"
             render_hud_overlay_png(clip.hud_text, w, h, hud_png)
-            cmd.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(hud_png)])
+            cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", str(hud_png)])
             hud_input_idx = next_input_idx
             next_input_idx += 1
 
@@ -577,14 +620,14 @@ class AutoEditService:
             audio_input_idx = next_input_idx
             next_input_idx += 1
         elif not has_src_audio:
-            cmd.extend(["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
+            cmd.extend(["-f", "lavfi", "-t", f"{exact_dur:.6f}", "-i", "anullsrc=r=48000:cl=stereo"])
             audio_input_idx = next_input_idx
             next_input_idx += 1
 
         # Build filter_complex
         fc_parts: list[str] = [f"[0:v]{','.join(v_filters)}[vbase]"]
         if hud_input_idx is not None:
-            hud_end = max(0.5, dur - 0.15)
+            hud_end = max(0.5, exact_dur - 0.15)
             fc_parts.append(
                 f"[vbase][{hud_input_idx}:v]overlay=0:0:enable='between(t,0.15,{hud_end:.3f})'[vout]"
             )
@@ -594,17 +637,17 @@ class AutoEditService:
         if has_tts and audio_input_idx is not None:
             fc_parts.append(
                 f"[{audio_input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f}[aout]"
+                f"apad=whole_dur={exact_dur:.6f},atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS[aout]"
             )
         elif has_src_audio:
             fc_parts.append(
                 f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f}[aout]"
+                f"apad=whole_dur={exact_dur:.6f},atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS[aout]"
             )
         else:
             fc_parts.append(
                 f"[{audio_input_idx}:a]aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:{dur:.3f}[aout]"
+                f"atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS[aout]"
             )
 
         cmd.extend(
@@ -615,8 +658,10 @@ class AutoEditService:
                 "[vout]",
                 "-map",
                 "[aout]",
+                "-r",
+                str(fps),
                 "-t",
-                f"{dur:.3f}",
+                f"{exact_dur:.6f}",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -698,52 +743,70 @@ class AutoEditService:
             err = (res.stderr or "Lỗi ghép concat").strip()[-500:]
             return False, f"FFmpeg ghép video thất bại:\n{err}"
 
-        # Build xfade + acrossfade filter graph for mixed cut / fade / dissolve
+        # Build concat + xfade/acrossfade filter graph using actual encoded video durations
+        fps = max(1, int(timeline.fps or 24))
+        tb = fps * 1000
+        seg_v_durs = [
+            max(0.5, _probe_video_duration(str(sp), self.config) or schedule[i][1])
+            for i, sp in enumerate(seg_paths)
+        ]
+
         cmd: list[str] = [ffmpeg, "-y"]
         for sp in seg_paths:
             cmd.extend(["-i", sp.name])
 
         filter_lines: list[str] = []
-        cur_v = "[0:v]"
-        cur_a = "[0:a]"
-        accumulated_dur = schedule[0][1]
+        for idx_in in range(len(seg_paths)):
+            filter_lines.append(
+                f"[{idx_in}:v]fps={fps},settb=1/{tb},setpts=PTS-STARTPTS[vin{idx_in}]"
+            )
+            filter_lines.append(
+                f"[{idx_in}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"atrim=0:{seg_v_durs[idx_in]:.6f},asetpts=PTS-STARTPTS[ain{idx_in}]"
+            )
+
+        cur_v = "[vin0]"
+        cur_a = "[ain0]"
+        accumulated_dur = seg_v_durs[0]
 
         for i in range(1, len(seg_paths)):
             prev_clip = clips[i - 1]
-            _, dur_i, _ = schedule[i]
+            dur_i = seg_v_durs[i]
             _, _, trans_after_prev = schedule[i - 1]
+            is_last = i == len(seg_paths) - 1
+            next_v = "[vout]" if is_last else f"[vx{i}]"
+            next_a = "[aout]" if is_last else f"[ax{i}]"
 
-            if prev_clip.transition == "fade" and trans_after_prev > 0.0:
-                xf_name = "fade"
-                xf_dur = trans_after_prev
-            elif prev_clip.transition == "dissolve" and trans_after_prev > 0.0:
-                xf_name = "dissolve"
-                xf_dur = trans_after_prev
+            if prev_clip.transition in ("fade", "dissolve") and trans_after_prev > 0.0:
+                xf_name = prev_clip.transition
+                min_xf = max(0.08, 2.0 / fps)
+                max_xf = max(min_xf, min(accumulated_dur * 0.45, dur_i * 0.45))
+                xf_dur = max(min_xf, min(trans_after_prev, max_xf))
+                offset = max(0.05, min(accumulated_dur - xf_dur, accumulated_dur - (2.0 / fps)))
+
+                filter_lines.append(
+                    f"{cur_v}[vin{i}]xfade=transition={xf_name}:duration={xf_dur:.3f}:"
+                    f"offset={offset:.3f},settb=1/{tb}{next_v}"
+                )
+                filter_lines.append(
+                    f"{cur_a}[ain{i}]acrossfade=d={xf_dur:.3f}:c1=tri:c2=tri{next_a}"
+                )
+                accumulated_dur = offset + dur_i
             else:
-                xf_name = "fade"
-                xf_dur = 0.04  # micro crossfade for seamless cut inside xfade chain
+                filter_lines.append(
+                    f"{cur_v}{cur_a}[vin{i}][ain{i}]concat=n=2:v=1:a=1[vc{i}][ac{i}]"
+                )
+                filter_lines.append(f"[vc{i}]fps={fps},settb=1/{tb}{next_v}")
+                filter_lines.append(f"[ac{i}]anull{next_a}")
+                accumulated_dur = accumulated_dur + dur_i
 
-            offset = max(0.05, accumulated_dur - xf_dur)
-            next_v = f"[vx{i}]" if i < len(seg_paths) - 1 else "[vout]"
-            next_a = f"[ax{i}]" if i < len(seg_paths) - 1 else "[aout]"
-
-            filter_lines.append(
-                f"{cur_v}[{i}:v]xfade=transition={xf_name}:duration={xf_dur:.3f}:offset={offset:.3f}{next_v}"
-            )
-            filter_lines.append(
-                f"{cur_a}[{i}:a]acrossfade=d={xf_dur:.3f}:c1=tri:c2=tri{next_a}"
-            )
             cur_v = next_v
             cur_a = next_a
-            accumulated_dur = offset + dur_i
-
-        script_file = work_dir / "stitch_filter.txt"
-        script_file.write_text(";\n".join(filter_lines), encoding="utf-8")
 
         cmd.extend(
             [
-                "-filter_complex_script",
-                script_file.name,
+                "-filter_complex",
+                ";".join(filter_lines),
                 "-map",
                 "[vout]",
                 "-map",
@@ -789,7 +852,7 @@ class AutoEditService:
         has_ass: bool,
         has_bgm: bool,
     ) -> tuple[bool, str]:
-        total_dur = max(1.0, probe_media_duration(str(stitched_path), self.config) or EditTimeline.compute_schedule_for(clips)[-1][0] + clips[-1].duration)
+        total_dur = max(1.0, _probe_video_duration(str(stitched_path), self.config) or EditTimeline.compute_schedule_for(clips)[-1][0] + clips[-1].duration)
         cmd: list[str] = [ffmpeg, "-y", "-i", stitched_path.name]
         if has_bgm:
             cmd.extend(["-stream_loop", "-1", "-i", str(Path(timeline.bgm_path).resolve())])

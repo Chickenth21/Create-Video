@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Optional
+import threading
+from typing import Any, Callable, Optional
 
 from google import genai
 from google.genai import types
@@ -168,14 +169,16 @@ class GeminiScriptProvider(ScriptProvider):
         aspect_ratio: str = "16:9",
         existing_characters: Optional[list[CharacterProfile]] = None,
         existing_locations: Optional[list[LocationProfile]] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
-        """Turn a story premise into characters, locations, and structured storyboard shots."""
+        """Turn a story premise into characters, locations, and structured storyboard shots (up to 120)."""
         cleaned_premise = premise.strip()
         if not cleaned_premise:
             raise ValueError("Vui lòng nhập ý tưởng hoặc nội dung truyện trước.")
 
         preset = get_style_preset(style_preset_id)
-        num_shots = max(3, min(30, int(num_shots)))
+        num_shots = max(3, min(120, int(num_shots)))
 
         existing_block = ""
         if existing_characters:
@@ -197,8 +200,62 @@ class GeminiScriptProvider(ScriptProvider):
                 + "\n".join(loc_lines)
             )
 
-        system_instruction = f"""You are an expert AI Short Drama & 3D Donghua Director.
-Convert the user's story/premise into a production-ready JSON storyboard for an episode with EXACTLY {num_shots} shots.
+        live_action_note = ""
+        if style_preset_id in ("xianxia_liveaction", "cinematic_real"):
+            live_action_note = (
+                "\n- Because style is Live-Action Cinema, write image_prompt/motion_prompt for photorealistic "
+                "real actors, natural skin pores, intricate fabric physics, 35mm shallow DOF, and cinematic mist/lighting (NEVER 2D anime or 3D CGI)."
+            )
+
+        def call_model(system_instruction: str, user_prompt: str) -> dict[str, Any]:
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tách kịch bản.")
+            client = self._create_client()
+            configured = (self.config.prompt_helper_model or "gemini-3.5-flash").strip()
+            candidates: list[str] = []
+            for m in [configured, *FALLBACK_SCRIPT_MODELS]:
+                if m and m not in candidates:
+                    candidates.append(m)
+
+            last_exc: Optional[Exception] = None
+            for model_name in candidates:
+                thinking_modes = (False,) if "flash-lite" in model_name.lower() else (True, False)
+                for use_fast_thinking in thinking_modes:
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Đã hủy tách kịch bản.")
+                    try:
+                        cfg_kwargs: dict[str, Any] = {
+                            "system_instruction": system_instruction,
+                            "temperature": 0.75,
+                            "response_mime_type": "application/json",
+                        }
+                        if use_fast_thinking:
+                            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=user_prompt,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                        raw_text = (getattr(response, "text", None) or "").strip()
+                        return parse_storyboard_json(raw_text)
+                    except Exception as exc:
+                        last_exc = exc
+                        err_str = str(exc)
+                        if use_fast_thinking and (
+                            "400" in err_str or "INVALID_ARGUMENT" in err_str or "thinking" in err_str.lower()
+                        ):
+                            logger.debug("Model %s rejected thinking_config, retrying without it", model_name)
+                            continue
+                        logger.warning("Storyboard generation failed on %s: %s", model_name, err_str[:180])
+                        break
+
+            assert last_exc is not None
+            raise _format_quota_or_api_error(last_exc, candidates[-1]) from last_exc
+
+        def build_sys_prompt(target_count: int, batch_note: str = "") -> str:
+            return f"""You are an expert AI Short Drama & Cinema Director.
+Convert the user's story/premise into a production-ready JSON storyboard for this segment with EXACTLY {target_count} shots.
 
 Target visual style: {preset.name_vi} ({preset.prompt_suffix})
 Target aspect ratio: {aspect_ratio}
@@ -240,49 +297,102 @@ Return ONLY valid JSON matching this schema:
 }}
 
 Rules:
-- Open Shot 1 with a strong visual hook, vary camera angles (avoid repeating the same angle consecutively), and end the final shot with a dramatic cliffhanger.
+- Vary camera angles (avoid repeating the same angle consecutively).
 - Group consecutive shots occurring in the same place under the exact same "location" name so backgrounds stay visually consistent.
 - All image_prompt, motion_prompt, character descriptions, and location descriptions MUST be in English. All dialogue, episode_title, synopsis, speaker, emotion, hud_text, and location names MUST be in Vietnamese.
 - duration_seconds must be an integer between 4 and 8.
-- transition must be one of "cut", "fade", or "dissolve".{existing_block}"""
+- transition must be one of "cut", "fade", or "dissolve".{live_action_note}{batch_note}{existing_block}"""
 
-        client = self._create_client()
-        configured = (self.config.prompt_helper_model or "gemini-3.5-flash").strip()
-        candidates: list[str] = []
-        for m in [configured, *FALLBACK_SCRIPT_MODELS]:
-            if m and m not in candidates:
-                candidates.append(m)
+        if num_shots <= 25:
+            if on_progress:
+                on_progress(f"Đang tách kịch bản {num_shots} cảnh...")
+            sys_p = build_sys_prompt(
+                num_shots,
+                batch_note="\n- Open Shot 1 with a strong visual hook and end the final shot with a dramatic cliffhanger.",
+            )
+            return call_model(sys_p, f"Story / Premise:\n{cleaned_premise}")
 
-        last_exc: Optional[Exception] = None
-        for model_name in candidates:
-            thinking_modes = (False,) if "flash-lite" in model_name.lower() else (True, False)
-            for use_fast_thinking in thinking_modes:
-                try:
-                    cfg_kwargs: dict[str, Any] = {
-                        "system_instruction": system_instruction,
-                        "temperature": 0.75,
-                        "response_mime_type": "application/json",
-                    }
-                    if use_fast_thinking:
-                        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        # Batch-chunking pipeline for long episodes (26..120 shots)
+        batch_size = 20
+        counts: list[int] = []
+        remaining = num_shots
+        while remaining > 0:
+            c = min(batch_size, remaining)
+            counts.append(c)
+            remaining -= c
 
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=f"Story / Premise:\n{cleaned_premise}",
-                        config=types.GenerateContentConfig(**cfg_kwargs),
-                    )
-                    raw_text = (getattr(response, "text", None) or "").strip()
-                    return parse_storyboard_json(raw_text)
-                except Exception as exc:
-                    last_exc = exc
-                    err_str = str(exc)
-                    if use_fast_thinking and (
-                        "400" in err_str or "INVALID_ARGUMENT" in err_str or "thinking" in err_str.lower()
-                    ):
-                        logger.debug("Model %s rejected thinking_config, retrying without it", model_name)
-                        continue
-                    logger.warning("Storyboard generation failed on %s: %s", model_name, err_str[:180])
-                    break
+        merged_title = ""
+        merged_synopsis = ""
+        all_chars: list[dict[str, str]] = []
+        seen_char_names: set[str] = set()
+        all_locs: list[dict[str, str]] = []
+        seen_loc_names: set[str] = set()
+        all_shots: list[dict[str, Any]] = []
 
-        assert last_exc is not None
-        raise _format_quota_or_api_error(last_exc, candidates[-1]) from last_exc
+        total_batches = len(counts)
+        for b_idx, b_count in enumerate(counts, start=1):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tách kịch bản.")
+            start_no = len(all_shots) + 1
+            end_no = start_no + b_count - 1
+            if on_progress:
+                on_progress(f"Đang tách kịch bản phần {b_idx}/{total_batches} (Cảnh {start_no}–{end_no}/{num_shots})...")
+
+            continuity = ""
+            if all_shots:
+                recent = all_shots[-3:]
+                recent_lines = [
+                    f"Shot {s['index']} [{s['location']} | {s['camera']}]: {s['dialogue']}"
+                    for s in recent
+                ]
+                known_c = ", ".join(c["name"] for c in all_chars) or "N/A"
+                known_l = ", ".join(loc["name"] for loc in all_locs) or "N/A"
+                continuity = (
+                    f"\n\nContinuity context (MUST continue seamlessly from Shot {all_shots[-1]['index']}):\n"
+                    f"- Established characters (reuse exact names): {known_c}\n"
+                    f"- Established locations (reuse exact names): {known_l}\n"
+                    f"- Previous last shots:\n" + "\n".join(recent_lines)
+                )
+
+            act_note = (
+                f"\n- You are writing ACT {b_idx}/{total_batches} covering shots {start_no}..{end_no} out of {num_shots} total shots."
+            )
+            if b_idx == 1:
+                act_note += " Open with an explosive hook."
+            elif b_idx == total_batches:
+                act_note += " Resolve the climax and end the final shot with a gripping cliffhanger."
+            else:
+                act_note += " Escalate conflict and keep strict continuity from the previous act."
+
+            part_data = call_model(
+                build_sys_prompt(b_count, batch_note=act_note),
+                f"Story / Premise:\n{cleaned_premise}{continuity}",
+            )
+            if not merged_title:
+                merged_title = str(part_data.get("episode_title") or "Tập 1").strip()
+            if not merged_synopsis:
+                merged_synopsis = str(part_data.get("synopsis") or "").strip()
+
+            for ch in part_data.get("characters") or []:
+                nm = str(ch.get("name") or "").strip()
+                if nm and nm.lower() not in seen_char_names:
+                    seen_char_names.add(nm.lower())
+                    all_chars.append(ch)
+            for loc in part_data.get("locations") or []:
+                lnm = str(loc.get("name") or "").strip()
+                if lnm and lnm.lower() not in seen_loc_names:
+                    seen_loc_names.add(lnm.lower())
+                    all_locs.append(loc)
+            for sh in part_data.get("shots") or []:
+                all_shots.append(sh)
+
+        for idx, sh in enumerate(all_shots, start=1):
+            sh["index"] = idx
+
+        return {
+            "episode_title": merged_title or "Tập 1",
+            "synopsis": merged_synopsis,
+            "characters": all_chars,
+            "locations": all_locs,
+            "shots": all_shots,
+        }

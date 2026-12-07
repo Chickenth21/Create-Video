@@ -13,6 +13,8 @@ from PySide6.QtCore import QObject, Signal
 
 from app.config import AppConfig
 from app.models import TaskStatus, VideoMode, VideoTask, load_history, now_iso, save_history
+from app.services.comfyui_video_service import ComfyUIVideoService
+from app.services.fal_video_service import FalVideoService
 from app.services.gemini_video_service import GeminiVideoService, TaskCancelledError
 
 logger = logging.getLogger(__name__)
@@ -109,7 +111,7 @@ class TaskQueueManager(QObject):
         return len(started_ids)
 
     def _prepare_task_for_retry(self, task: VideoTask) -> None:
-        """Reset task status and sync engine/model from current configuration."""
+        """Reset task status while preserving an explicitly chosen non-default engine."""
         task.status = TaskStatus.PENDING
         task.error_message = ""
         task.progress_message = "Chờ chạy lại..."
@@ -117,7 +119,7 @@ class TaskQueueManager(QObject):
             task.engine = "interactions"
             if self.config.engine == "interactions":
                 task.model = self.config.model
-        else:
+        elif not (task.engine or "").strip():
             task.engine = self.config.engine
             task.model = self.config.model
 
@@ -197,7 +199,13 @@ class TaskQueueManager(QObject):
         if task is None:
             return
 
-        service = GeminiVideoService(cfg_snapshot)
+        eng = (task.engine or getattr(cfg_snapshot, "engine", "interactions") or "interactions").strip().lower()
+        if eng == "comfyui_wan":
+            service = ComfyUIVideoService(cfg_snapshot)
+        elif eng in ("fal_kling", "fal_wan", "fal"):
+            service = FalVideoService(cfg_snapshot)
+        else:
+            service = GeminiVideoService(cfg_snapshot)
         output_dir = Path(cfg_snapshot.output_dir)
 
         def on_progress(msg: str, status_override: Optional[TaskStatus] = None) -> None:

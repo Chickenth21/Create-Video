@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig, get_effective_api_key
+from app.config import AppConfig, get_effective_api_key, get_resources_subdir
 from app.core.project_store import (
     get_project_audio_dir,
     get_project_dir,
@@ -54,12 +54,14 @@ from app.core.timeline import (
     build_timeline_from_project,
     resolve_dimensions,
 )
-from app.models import CharacterProfile, DramaProject, load_characters
+from app.models import CharacterProfile, DramaProject, StoryboardShot, load_characters
 from app.providers.base import DEFAULT_VIETNAMESE_VOICES
 from app.providers.tts_provider import TTSProvider, split_text_to_timed_segments
 from app.services.ai_edit_planner import AIEditPlanner
 from app.services.auto_edit_service import AutoEditService
 from app.services.capcut_export_service import CapCutExportService, detect_capcut_drafts_dir
+from app.services.compilation_service import CompilationService
+from app.services.lipsync_service import LipSyncService
 from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.widgets.async_worker import AsyncCallThread
 from app.ui.widgets.flow_layout import FlowLayout
@@ -103,11 +105,15 @@ class _BatchTTSWorker(QThread):
             self.progress_changed.emit(idx, total, f"Đang tạo giọng đọc cảnh {idx}/{total}...")
             voice_id = self._default_voice
             voice_rate = "+0%"
+            ref_audio_path = ""
+            ref_audio_text = ""
             if speaker.strip():
                 for p in self._profiles:
                     if p.name.strip().lower() == speaker.strip().lower():
                         voice_id = (p.voice_id or "").strip() or self._default_voice
                         voice_rate = (p.voice_rate or "").strip() or "+0%"
+                        ref_audio_path = (getattr(p, "ref_audio_path", "") or "").strip()
+                        ref_audio_text = (getattr(p, "ref_audio_text", "") or "").strip()
                         break
 
             try:
@@ -119,6 +125,8 @@ class _BatchTTSWorker(QThread):
                     voice_rate=voice_rate,
                     emotion=emotion,
                     cancel_event=self.cancel_event,
+                    ref_audio_path=ref_audio_path,
+                    ref_audio_text=ref_audio_text,
                 )
                 self.shot_tts_done.emit(shot_id, res.audio_path, res.duration_seconds, res.segments)
             except Exception as exc:
@@ -163,6 +171,81 @@ class _RenderWorker(QThread):
         self.finished_result.emit(ok, msg, artifacts, self._render_mode)
 
 
+class _BatchLipSyncWorker(QThread):
+    """Runs LipSyncService sequentially across speaking shots with both video and TTS audio."""
+
+    progress_changed = Signal(int, int, str)
+    shot_lipsync_done = Signal(str, str, str)  # shot_id, lipsync_path, audio_sig
+    shot_lipsync_error = Signal(str, str)  # shot_id, err
+    finished_all = Signal(bool)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        project_id: str,
+        shots: list[StoryboardShot],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._project_id = project_id
+        self._shots = list(shots)
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        svc = LipSyncService(self._config)
+        total = len(self._shots)
+        for i, shot in enumerate(self._shots, start=1):
+            if self.cancel_event.is_set():
+                self.finished_all.emit(True)
+                return
+            self.progress_changed.emit(i, total, f"Đang đồng bộ khẩu hình cảnh #{shot.index}...")
+            try:
+                saved = svc.sync_shot(
+                    shot=shot,
+                    project_id=self._project_id,
+                    on_progress=lambda m, idx=i, tot=total: self.progress_changed.emit(idx, tot, m),
+                    cancel_event=self.cancel_event,
+                )
+                self.shot_lipsync_done.emit(shot.id, saved, shot.lipsync_audio_sig)
+            except Exception as exc:
+                self.shot_lipsync_error.emit(shot.id, str(exc) or exc.__class__.__name__)
+        self.finished_all.emit(self.cancel_event.is_set())
+
+
+class _CompilationWorker(QThread):
+    """Background worker executing CompilationService.compile_episodes."""
+
+    progress_changed = Signal(str, int)
+    finished_result = Signal(bool, str, dict)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        project_ids: list[str],
+        title: str,
+        insert_cards: bool,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._project_ids = list(project_ids)
+        self._title = title
+        self._insert_cards = insert_cards
+        self.cancel_event = threading.Event()
+
+    def run(self) -> None:
+        svc = CompilationService(self._config)
+        ok, msg, arts = svc.compile_episodes(
+            project_ids=self._project_ids,
+            title=self._title,
+            insert_episode_cards=self._insert_cards,
+            on_progress=self.progress_changed.emit,
+            cancel_event=self.cancel_event,
+        )
+        self.finished_result.emit(ok, msg, arts)
+
+
 class AutoEditPanel(QWidget):
     """Tab for TTS synthesis, Animatic draft preview, AI Edit Planner, FFmpeg Auto-Edit, and CapCut export."""
 
@@ -175,7 +258,9 @@ class AutoEditPanel(QWidget):
         self._loading_ui = False
         self._loading_inspector = False
         self._tts_worker: Optional[_BatchTTSWorker] = None
+        self._lipsync_worker: Optional[_BatchLipSyncWorker] = None
         self._render_worker: Optional[_RenderWorker] = None
+        self._compile_worker: Optional[_CompilationWorker] = None
         self._ai_worker: Optional[AsyncCallThread] = None
         self._capcut_worker: Optional[AsyncCallThread] = None
         self._last_output_video: str = ""
@@ -187,6 +272,10 @@ class AutoEditPanel(QWidget):
         self._bgm_save_timer.setSingleShot(True)
         self._bgm_save_timer.setInterval(300)
         self._bgm_save_timer.timeout.connect(self._on_mastering_changed)
+        self._json_sync_timer = QTimer(self)
+        self._json_sync_timer.setSingleShot(True)
+        self._json_sync_timer.setInterval(250)
+        self._json_sync_timer.timeout.connect(self._flush_json_editor_sync)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -226,6 +315,7 @@ class AutoEditPanel(QWidget):
         self.fps_combo = QComboBox()
         self.fps_combo.addItem("24 fps", 24)
         self.fps_combo.addItem("30 fps", 30)
+        self.fps_combo.addItem("60 fps", 60)
         self.fps_combo.currentIndexChanged.connect(self._on_output_settings_changed)
         top_flow.addWidget(self.fps_combo)
 
@@ -239,6 +329,9 @@ class AutoEditPanel(QWidget):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_timeline_tab(), "🎙 1. Giọng đọc TTS && Timeline")
         self.tabs.addTab(self._build_json_tab(), "📄 2. Edit Plan JSON")
+        self.tabs.currentChanged.connect(
+            lambda idx: self._flush_json_editor_sync() if idx == 1 else None
+        )
         root.addWidget(self.tabs, 1)
 
         # 3. Bottom Progress + Log + Export Action Bar
@@ -285,6 +378,12 @@ class AutoEditPanel(QWidget):
         self.export_capcut_btn.setCursor(Qt.PointingHandCursor)
         self.export_capcut_btn.clicked.connect(self._export_capcut_draft)
 
+        self.compile_eps_btn = QPushButton("🎞 Ghép Nhiều Tập")
+        self.compile_eps_btn.setProperty("variant", "soft")
+        self.compile_eps_btn.setToolTip("Ghép nhiều tập đã xuất thành một video dài kèm Title Card & Chapters")
+        self.compile_eps_btn.setCursor(Qt.PointingHandCursor)
+        self.compile_eps_btn.clicked.connect(self._open_compilation_dialog)
+
         self.play_out_btn = QPushButton("▶ Xem Video")
         self.play_out_btn.setProperty("compact", True)
         self.play_out_btn.setEnabled(False)
@@ -299,6 +398,7 @@ class AutoEditPanel(QWidget):
         export_flow.addWidget(self.render_animatic_btn)
         export_flow.addWidget(self.render_final_btn)
         export_flow.addWidget(self.export_capcut_btn)
+        export_flow.addWidget(self.compile_eps_btn)
         export_flow.addWidget(self.play_out_btn)
         export_flow.addWidget(self.open_out_dir_btn)
         b_layout.addWidget(export_wrap)
@@ -343,6 +443,13 @@ class AutoEditPanel(QWidget):
         self.ai_plan_btn.setCursor(Qt.PointingHandCursor)
         self.ai_plan_btn.clicked.connect(self._run_ai_edit_planner)
 
+        self.lipsync_all_btn = QPushButton("👄 Lip-Sync Khẩu hình")
+        self.lipsync_all_btn.setProperty("compact", True)
+        self.lipsync_all_btn.setProperty("variant", "soft")
+        self.lipsync_all_btn.setToolTip("Đồng bộ khẩu hình môi theo giọng đọc TTS (ComfyUI LatentSync / fal.ai)")
+        self.lipsync_all_btn.setCursor(Qt.PointingHandCursor)
+        self.lipsync_all_btn.clicked.connect(self._lipsync_all_shots)
+
         self.stop_btn = QPushButton("⏹ Dừng")
         self.stop_btn.setProperty("compact", True)
         self.stop_btn.setProperty("variant", "danger")
@@ -350,6 +457,7 @@ class AutoEditPanel(QWidget):
         self.stop_btn.clicked.connect(self.stop_workers)
 
         tools.addWidget(self.tts_all_btn)
+        tools.addWidget(self.lipsync_all_btn)
         tools.addWidget(self.sync_btn)
         tools.addWidget(self.ai_plan_btn)
         tools.addWidget(self.stop_btn)
@@ -437,7 +545,9 @@ class AutoEditPanel(QWidget):
         r2.addWidget(self.clip_trans_dur_spin)
         ci.addLayout(r2)
 
-        ci.addWidget(QLabel("Lời thoại (hiển thị phụ đề & đọc TTS):"))
+        dialogue_lbl = QLabel("Lời thoại (hiển thị phụ đề & đọc TTS):")
+        dialogue_lbl.setWordWrap(True)
+        ci.addWidget(dialogue_lbl)
         self.clip_dialogue_edit = QPlainTextEdit()
         self.clip_dialogue_edit.setFixedHeight(56)
         ci.addWidget(self.clip_dialogue_edit)
@@ -446,12 +556,78 @@ class AutoEditPanel(QWidget):
         self.clip_hud_edit = QLineEdit()
         ci.addWidget(self.clip_hud_edit)
 
-        self.regen_one_tts_btn = QPushButton("🎙 Tạo lại TTS riêng cảnh này")
+        tts_ls_row = QHBoxLayout()
+        tts_ls_row.setSpacing(6)
+        self.regen_one_tts_btn = QPushButton("🎙 Tạo lại TTS cảnh này")
         self.regen_one_tts_btn.setProperty("compact", True)
         self.regen_one_tts_btn.setProperty("variant", "soft")
         self.regen_one_tts_btn.setCursor(Qt.PointingHandCursor)
         self.regen_one_tts_btn.clicked.connect(self._regenerate_selected_tts)
-        ci.addWidget(self.regen_one_tts_btn)
+        self.regen_one_lipsync_btn = QPushButton("👄 Lip-Sync cảnh này")
+        self.regen_one_lipsync_btn.setProperty("compact", True)
+        self.regen_one_lipsync_btn.setProperty("variant", "soft")
+        self.regen_one_lipsync_btn.setCursor(Qt.PointingHandCursor)
+        self.regen_one_lipsync_btn.clicked.connect(self._lipsync_selected_clip)
+        tts_ls_row.addWidget(self.regen_one_tts_btn, 1)
+        tts_ls_row.addWidget(self.regen_one_lipsync_btn, 1)
+        ci.addLayout(tts_ls_row)
+
+        self.clip_lipsync_cb = QCheckBox("Ưu tiên dùng video đã Lip-Sync cho cảnh này")
+        self.clip_lipsync_cb.setChecked(True)
+        self.clip_lipsync_cb.toggled.connect(self._save_inspector_to_clip)
+        ci.addWidget(self.clip_lipsync_cb)
+
+        intro_row = QHBoxLayout()
+        intro_row.setSpacing(4)
+        self.clip_intro_name_edit = QLineEdit()
+        self.clip_intro_name_edit.setPlaceholderText("Thẻ Nhân vật (vd: Lâm Phong)")
+        self.clip_intro_title_edit = QLineEdit()
+        self.clip_intro_title_edit.setPlaceholderText("Danh hiệu / Tu vi (vd: Kim Đan kỳ)")
+        intro_row.addWidget(self.clip_intro_name_edit, 1)
+        intro_row.addWidget(self.clip_intro_title_edit, 1)
+        ci.addLayout(intro_row)
+
+        sfx_row = QHBoxLayout()
+        sfx_row.setSpacing(4)
+        self.clip_sfx_edit = QLineEdit()
+        self.clip_sfx_edit.setReadOnly(True)
+        self.clip_sfx_edit.setPlaceholderText("SFX (tiếng kiếm, sấm, vút...)")
+        self.pick_sfx_btn = QPushButton("🔊 SFX")
+        self.pick_sfx_btn.setProperty("compact", True)
+        self.pick_sfx_btn.clicked.connect(self._pick_clip_sfx)
+        self.clear_sfx_btn = QPushButton("✕")
+        self.clear_sfx_btn.setProperty("compact", True)
+        self.clear_sfx_btn.setFixedWidth(26)
+        self.clear_sfx_btn.clicked.connect(self._clear_clip_sfx)
+        self.clip_sfx_vol_spin = QDoubleSpinBox()
+        self.clip_sfx_vol_spin.setRange(0.0, 1.5)
+        self.clip_sfx_vol_spin.setSingleStep(0.05)
+        self.clip_sfx_vol_spin.setValue(0.65)
+        sfx_row.addWidget(self.clip_sfx_edit, 1)
+        sfx_row.addWidget(self.pick_sfx_btn)
+        sfx_row.addWidget(self.clear_sfx_btn)
+        sfx_row.addWidget(self.clip_sfx_vol_spin)
+        ci.addLayout(sfx_row)
+
+        vfx_row = QHBoxLayout()
+        vfx_row.setSpacing(4)
+        self.clip_vfx_edit = QLineEdit()
+        self.clip_vfx_edit.setReadOnly(True)
+        self.clip_vfx_edit.setPlaceholderText("VFX lớp phủ (hào quang, tuyết, kiếm khí...)")
+        self.pick_vfx_btn = QPushButton("✨ VFX")
+        self.pick_vfx_btn.setProperty("compact", True)
+        self.pick_vfx_btn.clicked.connect(self._pick_clip_vfx)
+        self.clear_vfx_btn = QPushButton("✕")
+        self.clear_vfx_btn.setProperty("compact", True)
+        self.clear_vfx_btn.setFixedWidth(26)
+        self.clear_vfx_btn.clicked.connect(self._clear_clip_vfx)
+        self.clip_vfx_blend_combo = QComboBox()
+        self.clip_vfx_blend_combo.addItems(["screen", "lighten", "overlay"])
+        vfx_row.addWidget(self.clip_vfx_edit, 1)
+        vfx_row.addWidget(self.pick_vfx_btn)
+        vfx_row.addWidget(self.clear_vfx_btn)
+        vfx_row.addWidget(self.clip_vfx_blend_combo)
+        ci.addLayout(vfx_row)
 
         self.clip_dur_spin.valueChanged.connect(self._save_inspector_to_clip)
         self.clip_kb_combo.currentIndexChanged.connect(self._save_inspector_to_clip)
@@ -459,6 +635,10 @@ class AutoEditPanel(QWidget):
         self.clip_trans_dur_spin.valueChanged.connect(self._save_inspector_to_clip)
         self.clip_dialogue_edit.textChanged.connect(self._schedule_inspector_save)
         self.clip_hud_edit.textChanged.connect(self._schedule_inspector_save)
+        self.clip_intro_name_edit.textChanged.connect(self._schedule_inspector_save)
+        self.clip_intro_title_edit.textChanged.connect(self._schedule_inspector_save)
+        self.clip_sfx_vol_spin.valueChanged.connect(self._save_inspector_to_clip)
+        self.clip_vfx_blend_combo.currentIndexChanged.connect(self._save_inspector_to_clip)
 
         right_layout.addWidget(clip_box)
 
@@ -509,6 +689,70 @@ class AutoEditPanel(QWidget):
         for cb in (self.ducking_cb, self.audio_pacing_cb, self.burn_sub_cb, self.burn_hud_cb):
             cb.toggled.connect(self._on_mastering_changed)
             ml.addWidget(cb)
+
+        lut_row = QHBoxLayout()
+        lut_row.setSpacing(6)
+        self.lut_edit = QLineEdit()
+        self.lut_edit.setReadOnly(True)
+        self.lut_edit.setPlaceholderText("Màu phim LUT (.cube/.3dl) — tùy chọn")
+        self.pick_lut_btn = QPushButton("🎨 Chọn LUT")
+        self.pick_lut_btn.setProperty("compact", True)
+        self.pick_lut_btn.clicked.connect(self._pick_lut)
+        self.clear_lut_btn = QPushButton("✕")
+        self.clear_lut_btn.setProperty("compact", True)
+        self.clear_lut_btn.setFixedWidth(28)
+        self.clear_lut_btn.clicked.connect(self._clear_lut)
+        self.lut_intensity_spin = QDoubleSpinBox()
+        self.lut_intensity_spin.setRange(0.0, 1.0)
+        self.lut_intensity_spin.setSingleStep(0.05)
+        self.lut_intensity_spin.setValue(0.85)
+        self.lut_intensity_spin.valueChanged.connect(self._on_mastering_changed)
+        lut_row.addWidget(self.lut_edit, 1)
+        lut_row.addWidget(self.pick_lut_btn)
+        lut_row.addWidget(self.clear_lut_btn)
+        lut_row.addWidget(self.lut_intensity_spin)
+        ml.addLayout(lut_row)
+
+        fx_row = QHBoxLayout()
+        fx_row.setSpacing(6)
+        self.sub_style_combo = QComboBox()
+        self.sub_style_combo.addItem("Phụ đề: Cinema Glow", "cinema_glow")
+        self.sub_style_combo.addItem("Phụ đề: Karaoke từng chữ", "karaoke_word")
+        self.sub_style_combo.addItem("Phụ đề: Cổ điển", "classic")
+        self.sub_style_combo.currentIndexChanged.connect(self._on_mastering_changed)
+        self.upscale_combo = QComboBox()
+        self.upscale_combo.addItem("Nội suy FPS: Tắt", "none")
+        self.upscale_combo.addItem("Nội suy: FFmpeg HQ (minterpolate)", "ffmpeg_hq")
+        self.upscale_combo.addItem("Nội suy: ComfyUI RIFE 60fps", "comfyui_rife")
+        self.upscale_combo.currentIndexChanged.connect(self._on_mastering_changed)
+        fx_row.addWidget(self.sub_style_combo, 1)
+        fx_row.addWidget(self.upscale_combo, 1)
+        ml.addLayout(fx_row)
+
+        safe_outro_row = QHBoxLayout()
+        safe_outro_row.setSpacing(6)
+        self.safe_zone_cb = QCheckBox("Safe-Zone 9:16")
+        self.safe_zone_cb.setChecked(True)
+        self.safe_zone_cb.toggled.connect(self._on_mastering_changed)
+        self.outro_cb = QCheckBox("Outro:")
+        self.outro_cb.toggled.connect(self._on_mastering_changed)
+        self.outro_text_edit = QLineEdit()
+        self.outro_text_edit.setPlaceholderText("Còn tiếp...")
+        self.outro_text_edit.editingFinished.connect(self._on_mastering_changed)
+        safe_outro_row.addWidget(self.safe_zone_cb)
+        safe_outro_row.addWidget(self.outro_cb)
+        safe_outro_row.addWidget(self.outro_text_edit, 1)
+        ml.addLayout(safe_outro_row)
+
+        for cb in (
+            self.clip_kb_combo,
+            self.clip_trans_combo,
+            self.clip_vfx_blend_combo,
+            self.sub_style_combo,
+            self.upscale_combo,
+        ):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(8)
 
         right_layout.addWidget(master_box)
         right_layout.addStretch()
@@ -566,12 +810,19 @@ class AutoEditPanel(QWidget):
     def stop_workers(self) -> None:
         self._inspector_save_timer.stop()
         self._bgm_save_timer.stop()
+        self._json_sync_timer.stop()
         if self._tts_worker is not None and self._tts_worker.isRunning():
             self._tts_worker.cancel_event.set()
             self._tts_worker.wait(2000)
+        if self._lipsync_worker is not None and self._lipsync_worker.isRunning():
+            self._lipsync_worker.cancel_event.set()
+            self._lipsync_worker.wait(2000)
         if self._render_worker is not None and self._render_worker.isRunning():
             self._render_worker.cancel_event.set()
             self._render_worker.wait(2000)
+        if self._compile_worker is not None and self._compile_worker.isRunning():
+            self._compile_worker.cancel_event.set()
+            self._compile_worker.wait(2000)
         for attr in ("_ai_worker", "_capcut_worker"):
             worker = getattr(self, attr, None)
             if worker is not None:
@@ -587,7 +838,11 @@ class AutoEditPanel(QWidget):
     def _is_busy(self) -> bool:
         if self._tts_worker is not None and self._tts_worker.isRunning():
             return True
+        if self._lipsync_worker is not None and self._lipsync_worker.isRunning():
+            return True
         if self._render_worker is not None and self._render_worker.isRunning():
+            return True
+        if self._compile_worker is not None and self._compile_worker.isRunning():
             return True
         for attr in ("_ai_worker", "_capcut_worker"):
             w = getattr(self, attr, None)
@@ -723,6 +978,14 @@ class AutoEditPanel(QWidget):
                 fc.trim_start = old.trim_start
                 fc.trim_end = old.trim_end
                 fc.speed = old.speed
+                fc.sfx_path = old.sfx_path
+                fc.sfx_volume = old.sfx_volume
+                fc.sfx_offset = old.sfx_offset
+                fc.vfx_overlay_path = old.vfx_overlay_path
+                fc.vfx_blend_mode = old.vfx_blend_mode
+                fc.vfx_opacity = old.vfx_opacity
+                fc.intro_card_name = old.intro_card_name or getattr(shot, "intro_card_name", "")
+                fc.intro_card_title = old.intro_card_title or getattr(shot, "intro_card_title", "")
                 if not tl.audio_driven_pacing:
                     fc.duration = old.duration
                 elif fc.audio_duration <= 0:
@@ -731,6 +994,15 @@ class AutoEditPanel(QWidget):
         fresh.clips = merged_clips
         fresh.bgm_path = tl.bgm_path or proj.bgm_path
         fresh.bgm_volume = tl.bgm_volume if tl.bgm_path else proj.bgm_volume
+        fresh.subtitle_font_size = tl.subtitle_font_size
+        fresh.lut_path = tl.lut_path
+        fresh.lut_intensity = tl.lut_intensity
+        fresh.upscale_mode = tl.upscale_mode
+        fresh.subtitle_style = tl.subtitle_style
+        fresh.safe_zone_profile = tl.safe_zone_profile
+        fresh.outro_enabled = tl.outro_enabled
+        fresh.outro_text = tl.outro_text
+        fresh.outro_duration = tl.outro_duration
         return fresh
 
     def _apply_timeline_controls_to_ui(self) -> None:
@@ -751,6 +1023,15 @@ class AutoEditPanel(QWidget):
         self.audio_pacing_cb.setChecked(self._timeline.audio_driven_pacing)
         self.burn_sub_cb.setChecked(self._timeline.burn_subtitles)
         self.burn_hud_cb.setChecked(self._timeline.burn_hud)
+        self.lut_edit.setText(getattr(self._timeline, "lut_path", ""))
+        self.lut_intensity_spin.setValue(float(getattr(self._timeline, "lut_intensity", 0.85)))
+        ss_idx = self.sub_style_combo.findData(getattr(self._timeline, "subtitle_style", "cinema_glow"))
+        self.sub_style_combo.setCurrentIndex(ss_idx if ss_idx >= 0 else 0)
+        up_idx = self.upscale_combo.findData(getattr(self._timeline, "upscale_mode", "none"))
+        self.upscale_combo.setCurrentIndex(up_idx if up_idx >= 0 else 0)
+        self.safe_zone_cb.setChecked(getattr(self._timeline, "safe_zone_profile", "none") == "vertical_social_9x16")
+        self.outro_cb.setChecked(bool(getattr(self._timeline, "outro_enabled", False)))
+        self.outro_text_edit.setText(getattr(self._timeline, "outro_text", "Còn tiếp..."))
         self._loading_ui = False
         self._update_total_duration_pill()
 
@@ -812,6 +1093,12 @@ class AutoEditPanel(QWidget):
         self._timeline.audio_driven_pacing = self.audio_pacing_cb.isChecked()
         self._timeline.burn_subtitles = self.burn_sub_cb.isChecked()
         self._timeline.burn_hud = self.burn_hud_cb.isChecked()
+        self._timeline.lut_intensity = round(self.lut_intensity_spin.value(), 2)
+        self._timeline.subtitle_style = str(self.sub_style_combo.currentData() or "cinema_glow")
+        self._timeline.upscale_mode = str(self.upscale_combo.currentData() or "none")
+        self._timeline.safe_zone_profile = "vertical_social_9x16" if self.safe_zone_cb.isChecked() else "none"
+        self._timeline.outro_enabled = self.outro_cb.isChecked()
+        self._timeline.outro_text = self.outro_text_edit.text().strip() or "Còn tiếp..."
 
         if self._project:
             self._project.bgm_path = self._timeline.bgm_path
@@ -835,13 +1122,17 @@ class AutoEditPanel(QWidget):
 
     def _refresh_clip_table(self) -> None:
         prev_row = self.clip_table.currentRow()
+        self.clip_table.setUpdatesEnabled(False)
         self.clip_table.blockSignals(True)
-        self.clip_table.setRowCount(0)
-        for clip in self._timeline.clips:
-            row = self.clip_table.rowCount()
-            self.clip_table.insertRow(row)
-            self._populate_clip_row(row, clip)
-        self.clip_table.blockSignals(False)
+        try:
+            self.clip_table.setRowCount(0)
+            for clip in self._timeline.clips:
+                row = self.clip_table.rowCount()
+                self.clip_table.insertRow(row)
+                self._populate_clip_row(row, clip)
+        finally:
+            self.clip_table.blockSignals(False)
+            self.clip_table.setUpdatesEnabled(True)
 
         if self._timeline.clips:
             target = prev_row if 0 <= prev_row < len(self._timeline.clips) else 0
@@ -860,7 +1151,14 @@ class AutoEditPanel(QWidget):
             return item
 
         has_media = bool(clip.media_path and Path(clip.media_path).is_file())
-        src_lbl = "Video" if clip.source_type == "video" else ("Ảnh KF" if has_media else "Thiếu")
+        if clip.source_type == "video":
+            src_lbl = "Video [LS]" if getattr(clip, "using_lipsync", False) else "Video"
+            if self._project:
+                shot_obj = next((s for s in self._project.shots if s.id == clip.shot_id), None)
+                if shot_obj and shot_obj.lipsync_video_path and shot_obj.is_lipsync_stale():
+                    src_lbl = "Video [LS cũ]"
+        else:
+            src_lbl = "Ảnh KF" if has_media else "Thiếu"
         has_tts = bool(clip.audio_path and Path(clip.audio_path).is_file())
         tts_lbl = f"{clip.audio_duration:.1f}s" if has_tts and clip.audio_duration > 0 else ("Có" if has_tts else "—")
 
@@ -906,6 +1204,13 @@ class AutoEditPanel(QWidget):
         self.clip_trans_dur_spin.setValue(0.0)
         self.clip_dialogue_edit.clear()
         self.clip_hud_edit.clear()
+        self.clip_lipsync_cb.setChecked(True)
+        self.clip_intro_name_edit.clear()
+        self.clip_intro_title_edit.clear()
+        self.clip_sfx_edit.clear()
+        self.clip_sfx_vol_spin.setValue(0.65)
+        self.clip_vfx_edit.clear()
+        self.clip_vfx_blend_combo.setCurrentIndex(0)
         self._loading_inspector = False
 
     def _load_clip_into_inspector(self, clip: TimelineClip) -> None:
@@ -918,6 +1223,19 @@ class AutoEditPanel(QWidget):
         self.clip_trans_dur_spin.setValue(clip.transition_duration)
         self.clip_dialogue_edit.setPlainText(clip.dialogue)
         self.clip_hud_edit.setText(clip.hud_text)
+        shot_obj = (
+            next((s for s in self._project.shots if s.id == clip.shot_id), None)
+            if self._project
+            else None
+        )
+        self.clip_lipsync_cb.setChecked(bool(shot_obj.lipsync_enabled) if shot_obj else True)
+        self.clip_intro_name_edit.setText(getattr(clip, "intro_card_name", ""))
+        self.clip_intro_title_edit.setText(getattr(clip, "intro_card_title", ""))
+        self.clip_sfx_edit.setText(getattr(clip, "sfx_path", ""))
+        self.clip_sfx_vol_spin.setValue(float(getattr(clip, "sfx_volume", 0.65)))
+        self.clip_vfx_edit.setText(getattr(clip, "vfx_overlay_path", ""))
+        vb_idx = self.clip_vfx_blend_combo.findText(getattr(clip, "vfx_blend_mode", "screen"))
+        self.clip_vfx_blend_combo.setCurrentIndex(vb_idx if vb_idx >= 0 else 0)
         self._loading_inspector = False
 
     def _schedule_inspector_save(self) -> None:
@@ -954,6 +1272,32 @@ class AutoEditPanel(QWidget):
                 for s in split_text_to_timed_segments(new_dlg, cue_dur)
             ]
         clip.hud_text = self.clip_hud_edit.text().strip()
+        clip.intro_card_name = self.clip_intro_name_edit.text().strip()
+        clip.intro_card_title = self.clip_intro_title_edit.text().strip()
+        clip.sfx_volume = round(self.clip_sfx_vol_spin.value(), 2)
+        clip.vfx_blend_mode = self.clip_vfx_blend_combo.currentText() or "screen"
+        if self._project:
+            shot_obj = next((s for s in self._project.shots if s.id == clip.shot_id), None)
+            if shot_obj is not None:
+                shot_changed = False
+                if shot_obj.intro_card_name != clip.intro_card_name or shot_obj.intro_card_title != clip.intro_card_title:
+                    shot_obj.intro_card_name = clip.intro_card_name
+                    shot_obj.intro_card_title = clip.intro_card_title
+                    shot_changed = True
+                want_ls = self.clip_lipsync_cb.isChecked()
+                if shot_obj.lipsync_enabled != want_ls:
+                    shot_obj.lipsync_enabled = want_ls
+                    shot_changed = True
+                    if want_ls and shot_obj.lipsync_video_path and Path(shot_obj.lipsync_video_path).is_file():
+                        clip.media_path = shot_obj.lipsync_video_path
+                        clip.source_type = "video"
+                        clip.using_lipsync = True
+                    elif shot_obj.video_path and Path(shot_obj.video_path).is_file():
+                        clip.media_path = shot_obj.video_path
+                        clip.source_type = "video"
+                        clip.using_lipsync = False
+                if shot_changed:
+                    save_project(self._project)
 
         row = self.clip_table.currentRow()
         if row >= 0:
@@ -978,6 +1322,63 @@ class AutoEditPanel(QWidget):
         self._timeline.bgm_path = ""
         self._on_mastering_changed()
 
+    def _pick_lut(self) -> None:
+        lut_dir = get_resources_subdir("luts")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Chọn file LUT màu điện ảnh", str(lut_dir), "LUT Files (*.cube *.3dl);;Tất cả (*.*)"
+        )
+        if path:
+            self.lut_edit.setText(path)
+            self._timeline.lut_path = path
+            self._on_mastering_changed()
+
+    def _clear_lut(self) -> None:
+        self.lut_edit.clear()
+        self._timeline.lut_path = ""
+        self._on_mastering_changed()
+
+    def _pick_clip_sfx(self) -> None:
+        clip = self._current_clip()
+        if clip is None:
+            return
+        sfx_dir = get_resources_subdir("sfx")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Chọn âm thanh hiệu ứng (SFX)", str(sfx_dir), "Audio (*.wav *.mp3 *.ogg *.m4a);;Tất cả (*.*)"
+        )
+        if path:
+            clip.sfx_path = path
+            self.clip_sfx_edit.setText(path)
+            self._commit_inspector_to_clip()
+
+    def _clear_clip_sfx(self) -> None:
+        clip = self._current_clip()
+        if clip is None:
+            return
+        clip.sfx_path = ""
+        self.clip_sfx_edit.clear()
+        self._commit_inspector_to_clip()
+
+    def _pick_clip_vfx(self) -> None:
+        clip = self._current_clip()
+        if clip is None:
+            return
+        vfx_dir = get_resources_subdir("vfx")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Chọn lớp phủ hiệu ứng (VFX)", str(vfx_dir), "Media (*.mp4 *.mov *.webm *.png *.jpg);;Tất cả (*.*)"
+        )
+        if path:
+            clip.vfx_overlay_path = path
+            self.clip_vfx_edit.setText(path)
+            self._commit_inspector_to_clip()
+
+    def _clear_clip_vfx(self) -> None:
+        clip = self._current_clip()
+        if clip is None:
+            return
+        clip.vfx_overlay_path = ""
+        self.clip_vfx_edit.clear()
+        self._commit_inspector_to_clip()
+
     def set_bgm_path(self, path: str) -> None:
         """Set background music file externally (e.g., from MusicRemixPanel)."""
         if not path or not Path(path).is_file():
@@ -988,6 +1389,13 @@ class AutoEditPanel(QWidget):
         self._append_log(f"Đã nhận nhạc nền từ tab Đổi thể loại Nhạc: {Path(path).name}")
 
     def _sync_json_editor_from_timeline(self) -> None:
+        if hasattr(self, "tabs") and self.tabs.currentIndex() == 1:
+            self._flush_json_editor_sync()
+        else:
+            self._json_sync_timer.start()
+
+    def _flush_json_editor_sync(self) -> None:
+        self._json_sync_timer.stop()
         self.json_edit.setPlainText(self._timeline.to_json())
 
     def _apply_json_editor(self) -> None:
@@ -1010,12 +1418,15 @@ class AutoEditPanel(QWidget):
             self.res_combo,
             self.fps_combo,
             self.tts_all_btn,
+            self.lipsync_all_btn,
             self.regen_one_tts_btn,
+            self.regen_one_lipsync_btn,
             self.sync_btn,
             self.ai_plan_btn,
             self.render_animatic_btn,
             self.render_final_btn,
             self.export_capcut_btn,
+            self.compile_eps_btn,
         ):
             ctrl.setEnabled(not busy)
         self.stop_btn.setEnabled(busy)
@@ -1077,11 +1488,14 @@ class AutoEditPanel(QWidget):
     def _on_shot_tts_done(self, shot_id: str, audio_path: str, duration: float, segments: list) -> None:
         if not self._project:
             return
+        stale_warning = False
         for s in self._project.shots:
             if s.id == shot_id:
                 s.audio_path = audio_path
                 s.audio_duration = duration
                 s.subtitle_segments = segments
+                if s.lipsync_video_path and s.is_lipsync_stale():
+                    stale_warning = True
                 break
         for c in self._timeline.clips:
             if c.shot_id == shot_id:
@@ -1090,12 +1504,20 @@ class AutoEditPanel(QWidget):
                 if self._timeline.audio_driven_pacing and duration > 0:
                     c.duration = round(max(2.0, duration + self._timeline.pad_seconds), 2)
                 c.subtitle_cues = [
-                    SubtitleCue(start=float(seg["start"]), end=float(seg["end"]), text=str(seg["text"]), speaker=c.speaker)
+                    SubtitleCue(
+                        start=float(seg["start"]),
+                        end=float(seg["end"]),
+                        text=str(seg["text"]),
+                        speaker=c.speaker,
+                        words=list(seg.get("words") or []) if isinstance(seg.get("words"), list) else [],
+                    )
                     for seg in segments
                     if str(seg.get("text") or "").strip()
                 ]
                 break
         self._append_log(f"[TTS {shot_id}] Xong ({duration:.2f}s) -> {Path(audio_path).name}")
+        if stale_warning:
+            self._append_log(f"[Cảnh báo] Lời thoại {shot_id} vừa đổi — cần bấm Lip-Sync lại.")
 
     def _on_tts_finished(self, cancelled: bool) -> None:
         self._set_busy(False)
@@ -1103,6 +1525,105 @@ class AutoEditPanel(QWidget):
             save_project(self._project)
         self._save_timeline_and_refresh()
         self.status_lbl.setText("Đã hủy tạo TTS." if cancelled else "Hoàn tất tạo giọng đọc TTS!")
+        self.progress_bar.setValue(0 if cancelled else 100)
+
+    def _lipsync_all_shots(self) -> None:
+        if not self._project or not self._project.shots:
+            QMessageBox.information(self, "Chưa có cảnh", "Hãy chọn một tập phim trước.")
+            return
+        targets: list[StoryboardShot] = []
+        skipped_reasons: list[str] = []
+        for s in self._project.shots:
+            spk = (s.speaker or "").strip().lower()
+            if spk in ("người dẫn chuyện", "narrator", "thuyết minh"):
+                skipped_reasons.append(f"Cảnh #{s.index}: Người dẫn chuyện (bỏ qua Lip-Sync)")
+                continue
+            if not s.lipsync_enabled:
+                skipped_reasons.append(f"Cảnh #{s.index}: Đã tắt Lip-Sync trên cảnh")
+                continue
+            if not s.video_path or not Path(s.video_path).is_file():
+                skipped_reasons.append(f"Cảnh #{s.index}: Thiếu video gốc")
+                continue
+            if not s.audio_path or not Path(s.audio_path).is_file():
+                skipped_reasons.append(f"Cảnh #{s.index}: Thiếu file TTS")
+                continue
+            targets.append(s)
+
+        for reason in skipped_reasons:
+            self._append_log(f"[Lip-Sync Bỏ qua] {reason}")
+
+        if not targets:
+            QMessageBox.warning(
+                self,
+                "Không có cảnh phù hợp để Lip-Sync",
+                "Không có cảnh hội thoại nhân vật nào đủ CẢ video gốc + file TTS (hoặc toàn bộ là Người dẫn chuyện).",
+            )
+            return
+        self._launch_lipsync_worker(targets)
+
+    def _lipsync_selected_clip(self) -> None:
+        clip = self._current_clip()
+        if not self._project or clip is None:
+            return
+        shot = next((s for s in self._project.shots if s.id == clip.shot_id), None)
+        if shot is None or not shot.video_path or not Path(shot.video_path).is_file():
+            QMessageBox.warning(self, "Thiếu video", "Cảnh này chưa có video gốc để Lip-Sync.")
+            return
+        if not shot.audio_path or not Path(shot.audio_path).is_file():
+            QMessageBox.warning(self, "Thiếu TTS", "Hãy tạo giọng đọc TTS cho cảnh này trước.")
+            return
+        self._launch_lipsync_worker([shot])
+
+    def _launch_lipsync_worker(self, shots: list[StoryboardShot]) -> None:
+        if self._is_busy():
+            return
+        assert self._project is not None
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText(f"Đang chạy Lip-Sync cho {len(shots)} cảnh...")
+        self._append_log(f"Bắt đầu đồng bộ khẩu hình ({len(shots)} cảnh)...")
+        self._lipsync_worker = _BatchLipSyncWorker(
+            config=self.config,
+            project_id=self._project.id,
+            shots=shots,
+            parent=self,
+        )
+        self._lipsync_worker.progress_changed.connect(
+            lambda cur, tot, msg: (
+                self.progress_bar.setValue(int(cur * 100 / max(1, tot))),
+                self.status_lbl.setText(msg),
+            )
+        )
+        self._lipsync_worker.shot_lipsync_done.connect(self._on_shot_lipsync_done)
+        self._lipsync_worker.shot_lipsync_error.connect(
+            lambda sid, err: self._append_log(f"[Lỗi Lip-Sync {sid}] {err}")
+        )
+        self._lipsync_worker.finished_all.connect(self._on_lipsync_finished)
+        self._lipsync_worker.start()
+
+    def _on_shot_lipsync_done(self, shot_id: str, lipsync_path: str, audio_sig: str) -> None:
+        if not self._project:
+            return
+        for s in self._project.shots:
+            if s.id == shot_id:
+                s.lipsync_video_path = lipsync_path
+                s.lipsync_audio_sig = audio_sig
+                s.lipsync_enabled = True
+                break
+        for c in self._timeline.clips:
+            if c.shot_id == shot_id:
+                c.source_type = "video"
+                c.media_path = lipsync_path
+                c.using_lipsync = True
+                break
+        self._append_log(f"[Lip-Sync {shot_id}] Xong -> {Path(lipsync_path).name}")
+
+    def _on_lipsync_finished(self, cancelled: bool) -> None:
+        self._set_busy(False)
+        if self._project:
+            save_project(self._project)
+        self._save_timeline_and_refresh()
+        self.status_lbl.setText("Đã hủy Lip-Sync." if cancelled else "Hoàn tất đồng bộ khẩu hình Lip-Sync!")
         self.progress_bar.setValue(0 if cancelled else 100)
 
     def _run_ai_edit_planner(self) -> None:
@@ -1307,6 +1828,98 @@ class AutoEditPanel(QWidget):
         else:
             self.status_lbl.setText("Xuất CapCut thất bại.")
             QMessageBox.warning(self, "Xuất CapCut thất bại", msg)
+
+    def _open_compilation_dialog(self) -> None:
+        if self._is_busy():
+            return
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem
+
+        projs = list_projects()
+        exported = [
+            p
+            for p in projs
+            if (p.last_export_path and Path(p.last_export_path).is_file())
+            or (p.last_animatic_path and Path(p.last_animatic_path).is_file())
+        ]
+        if len(exported) < 2:
+            QMessageBox.information(
+                self,
+                "Chưa đủ tập đã xuất",
+                "Cần ít nhất 2 dự án/tập đã xuất MP4 (Final hoặc Animatic) để ghép Tuyển tập.",
+            )
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Ghép Nhiều Tập Thành Phim Dài")
+        dlg.resize(460, 380)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Chọn các tập theo thứ tự ghép (ít nhất 2 tập):"))
+        title_edit = QLineEdit("Tuyển Tập Tiên Hiệp")
+        lay.addWidget(title_edit)
+
+        lw = QListWidget()
+        for p in exported:
+            item = QListWidgetItem(f"{p.title} ({len(p.shots)} cảnh)")
+            item.setData(Qt.UserRole, p.id)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            lw.addItem(item)
+        lay.addWidget(lw, 1)
+
+        cards_cb = QCheckBox("Chèn Title Card mở đầu mỗi tập (2.0s)")
+        cards_cb.setChecked(True)
+        lay.addWidget(cards_cb)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        selected_ids = [
+            str(lw.item(i).data(Qt.UserRole))
+            for i in range(lw.count())
+            if lw.item(i).checkState() == Qt.Checked
+        ]
+        if len(selected_ids) < 2:
+            QMessageBox.warning(self, "Chọn thiếu", "Vui lòng chọn ít nhất 2 tập để ghép.")
+            return
+
+        self._set_busy(True)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText("Đang ghép nhiều tập thành Tuyển tập...")
+        self._append_log(f"Bắt đầu ghép {len(selected_ids)} tập...")
+        self._compile_worker = _CompilationWorker(
+            self.config,
+            selected_ids,
+            title_edit.text().strip() or "Tuyen_Tap",
+            cards_cb.isChecked(),
+            parent=self,
+        )
+        self._compile_worker.progress_changed.connect(
+            lambda msg, pct: (self.progress_bar.setValue(pct), self.status_lbl.setText(msg))
+        )
+        self._compile_worker.finished_result.connect(self._on_compilation_done)
+        self._compile_worker.start()
+
+    def _on_compilation_done(self, ok: bool, msg: str, artifacts: dict) -> None:
+        self._set_busy(False)
+        self._append_log(msg)
+        if ok:
+            vid = artifacts.get("video", "")
+            self._last_output_video = vid
+            self.play_out_btn.setEnabled(bool(vid and Path(vid).is_file()))
+            self.status_lbl.setText("Hoàn tất ghép Tuyển tập!")
+            QMessageBox.information(
+                self,
+                "Ghép Nhiều Tập Thành Công",
+                f"{msg}\nChapters: {artifacts.get('chapters', '')}",
+            )
+        else:
+            self.progress_bar.setValue(0)
+            QMessageBox.warning(self, "Ghép Nhiều Tập Thất Bại", msg)
 
     def _open_last_video(self) -> None:
         if self._last_output_video:

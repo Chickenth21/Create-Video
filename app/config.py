@@ -56,6 +56,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 PROJECTS_DIR = DATA_DIR / "projects"
 ASSETS_DIR = DATA_DIR / "assets"
+RESOURCES_DIR = PROJECT_ROOT / "resources"
 CONFIG_FILE = DATA_DIR / "config.json"
 HISTORY_FILE = DATA_DIR / "history.json"
 CHARACTERS_FILE = DATA_DIR / "characters.json"
@@ -78,11 +79,30 @@ class AppConfig:
     comfyui_steps: int = 24
     comfyui_cfg: float = 6.5
     comfyui_ipadapter_weight: float = 0.50
+    comfyui_lora_name: str = ""
+    comfyui_lora_weight: float = 0.75
+    comfyui_face_mode: str = "auto"  # "auto" | "faceid_plus_v2" | "instantid" | "ipadapter_plus"
+    comfyui_face_weight: float = 0.70
+    comfyui_enable_facedetailer: bool = False
+    comfyui_video_url: str = ""
+    comfyui_wan_model: str = "wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors"
+    comfyui_wan_preset: str = "wan21_i2v"
+    comfyui_wan_steps: int = 20
+    comfyui_wan_cfg: float = 6.0
+    comfyui_wan_shift: float = 8.0
     prompt_helper_model: str = "gemini-3.5-flash"
     tts_model: str = "gemini-2.5-flash-preview-tts"
     default_voice_id: str = "vi-VN-NamMinhNeural"
+    elevenlabs_api_key: str = ""
+    elevenlabs_model_id: str = "eleven_multilingual_v2"
+    local_tts_url: str = ""
+    local_tts_mode: str = "f5_fastapi"
     music_model: str = "lyria-3-clip-preview"
     fal_api_key: str = ""
+    fal_video_model: str = "fal-ai/kling-video/v2.1/standard/image-to-video"
+    fal_start_end_model: str = "fal-ai/kling-video/v1.6/pro/image-to-video"
+    lipsync_backend: str = "comfyui_latentsync"
+    fal_lipsync_model: str = "fal-ai/latentsync"
     suno_api_base: str = ""
     suno_api_key: str = ""
     local_acestep_cmd: str = ""
@@ -121,6 +141,11 @@ def load_config() -> AppConfig:
         cfg.comfyui_steps = max(10, min(60, int(cfg.comfyui_steps)))
         cfg.comfyui_cfg = max(1.0, min(15.0, float(cfg.comfyui_cfg)))
         cfg.comfyui_ipadapter_weight = max(0.0, min(1.0, float(cfg.comfyui_ipadapter_weight)))
+        cfg.comfyui_lora_weight = max(0.0, min(1.5, float(cfg.comfyui_lora_weight)))
+        cfg.comfyui_face_weight = max(0.0, min(1.5, float(cfg.comfyui_face_weight)))
+        cfg.comfyui_wan_steps = max(4, min(60, int(cfg.comfyui_wan_steps)))
+        cfg.comfyui_wan_cfg = max(1.0, min(15.0, float(cfg.comfyui_wan_cfg)))
+        cfg.comfyui_wan_shift = max(1.0, min(20.0, float(cfg.comfyui_wan_shift)))
         cfg.ensure_dirs()
         return cfg
     except Exception as exc:
@@ -146,6 +171,70 @@ def get_effective_api_key(cfg: AppConfig) -> str:
     if key:
         return key
     return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def get_effective_fal_api_key(cfg: AppConfig) -> str:
+    """Return configured fal.ai API key or fall back to FAL_KEY env variable."""
+    key = (getattr(cfg, "fal_api_key", "") or "").strip()
+    if key:
+        return key
+    return os.environ.get("FAL_KEY", "").strip()
+
+
+def get_effective_elevenlabs_api_key(cfg: AppConfig) -> str:
+    """Return configured ElevenLabs API key or fall back to ELEVENLABS_API_KEY env."""
+    key = (getattr(cfg, "elevenlabs_api_key", "") or "").strip()
+    if key:
+        return key
+    return os.environ.get("ELEVENLABS_API_KEY", "").strip()
+
+
+def get_effective_comfyui_video_url(cfg: AppConfig) -> str:
+    """Return remote/local ComfyUI server URL dedicated to video/lip-sync generation."""
+    video_url = (getattr(cfg, "comfyui_video_url", "") or "").strip()
+    if video_url:
+        return video_url.rstrip("/")
+    base_url = (getattr(cfg, "comfyui_url", "") or "http://127.0.0.1:8188").strip()
+    return base_url.rstrip("/") or "http://127.0.0.1:8188"
+
+
+def get_resources_subdir(name: str) -> Path:
+    """Safely resolve and ensure a subdirectory inside resources/."""
+    clean = (name or "").strip().strip("/\\")
+    if not clean or ".." in clean or "/" in clean or "\\" in clean:
+        raise ValueError(f"Invalid resource subdir name: {name!r}")
+    root = RESOURCES_DIR.resolve()
+    target = (root / clean).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Unsafe resource subdir path: {name!r}")
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def validate_engine_credentials(cfg: AppConfig, engine: str) -> tuple[bool, str]:
+    """Validate credentials / URLs required by the specified video generation engine."""
+    eng = (engine or getattr(cfg, "engine", "interactions") or "interactions").strip().lower()
+    if eng == "comfyui_wan":
+        url = get_effective_comfyui_video_url(cfg)
+        if url.startswith(("http://", "https://")):
+            return True, ""
+        return (
+            False,
+            "Engine ComfyUI Wan yêu cầu URL ComfyUI hợp lệ (http://... hoặc https://...).",
+        )
+    if eng in ("fal_kling", "fal_wan", "fal"):
+        if get_effective_fal_api_key(cfg):
+            return True, ""
+        return (
+            False,
+            "Engine fal.ai yêu cầu Fal API Key (hoặc biến môi trường FAL_KEY) trong Cài đặt.",
+        )
+    if get_effective_api_key(cfg):
+        return True, ""
+    return (
+        False,
+        f"Engine '{eng}' yêu cầu Gemini API Key trong Cài đặt.",
+    )
 
 
 def resolve_ffmpeg_path(cfg: AppConfig) -> Optional[str]:

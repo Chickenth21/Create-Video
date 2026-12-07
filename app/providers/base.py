@@ -56,6 +56,20 @@ STYLE_PRESETS: dict[str, StylePreset] = {
             "cartoon, anime, 3D CGI plastic skin, blurry, deformed hands, extra fingers, watermark"
         ),
     ),
+    "xianxia_liveaction": StylePreset(
+        id="xianxia_liveaction",
+        name_vi="Tiên Hiệp Người Thật 9:16 (Live-Action Cinema)",
+        prompt_suffix=(
+            "35mm live-action Chinese xianxia cinema film still, photorealistic real human actor, "
+            "natural skin pores and hair strands, intricate embroidered traditional hanfu silk robes, "
+            "jade ornaments, floating immortal peaks in atmospheric mist, dramatic volumetric rim lighting, "
+            "shallow depth of field, movie color grading"
+        ),
+        negative_prompt=(
+            "2D anime, flat cartoon, 3D CGI plastic doll skin, blurry, deformed hands, "
+            "extra fingers, distorted face, warped text, watermark, low quality"
+        ),
+    ),
     "anime_2d": StylePreset(
         id="anime_2d",
         name_vi="Anime 2D Điện ảnh (Cel Shading)",
@@ -92,6 +106,9 @@ DEFAULT_VIETNAMESE_VOICES: list[tuple[str, str]] = [
     ("Gemini TTS — Giọng Nam kể chuyện", "gemini-tts:Charon"),
     ("Gemini TTS — Giọng Nữ nhẹ nhàng", "gemini-tts:Aoede"),
     ("Gemini TTS — Giọng Tinh linh / Trẻ", "gemini-tts:Puck"),
+    ("Local F5-TTS / VietTTS — Giọng Clone Nhân Vật", "local_tts:clone"),
+    ("ElevenLabs — Rachel / Đa ngôn ngữ v2 (Key)", "elevenlabs:21m00Tcm4TlvDq8ikWAM"),
+    ("ElevenLabs — Antoni / Nam trầm v2 (Key)", "elevenlabs:ErXwobaYiN019PkySvjV"),
 ]
 
 
@@ -151,5 +168,7 @@ class ScriptProvider(ABC):
         aspect_ratio: str = "16:9",
         existing_characters: Optional[list[Any]] = None,
         existing_locations: Optional[list[Any]] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
         """Convert a story premise into structured characters and storyboard shots."""

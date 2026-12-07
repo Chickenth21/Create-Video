@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,6 +19,16 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 def escape_concat_path(path: str | Path) -> str:
     """Format an absolute path safely for FFmpeg concat demuxer `file '...'` lines."""
     return str(Path(path).resolve()).replace("\\", "/").replace("'", "'\\''")
+
+
+def stage_ascii_file(src_path: Path, dst_dir: Path, stem: str) -> Path:
+    """Copy a file to an ASCII-safe filename inside dst_dir to avoid FFmpeg filter escaping bugs."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in ("_", "-"))) else "_" for ch in stem) or "asset"
+    dst = dst_dir / f"{safe_stem}{src_path.suffix.lower()}"
+    if src_path.resolve() != dst.resolve():
+        shutil.copy2(src_path, dst)
+    return dst
 
 
 def probe_stream_info(media_path: str, config: AppConfig) -> dict[str, Any]:
@@ -102,7 +114,9 @@ class FFmpegService:
         """Return True if an FFmpeg binary is found."""
         return self.get_path() is not None
 
-    def merge_videos(self, video_paths: list[str], output_path: str) -> tuple[bool, str]:
+    def merge_videos(
+        self, video_paths: list[str], output_path: str, target_fps: Optional[int] = None
+    ) -> tuple[bool, str]:
         """Merge multiple MP4 clips sequentially into a single output file."""
         ffmpeg = self.get_path()
         if not ffmpeg:
@@ -190,6 +204,19 @@ class FFmpegService:
             if target_h % 2:
                 target_h += 1
 
+            eff_fps = target_fps
+            if eff_fps is None and infos:
+                raw_fps = str(infos[0].get("fps") or "24/1")
+                try:
+                    if "/" in raw_fps:
+                        num, den = raw_fps.split("/", 1)
+                        eff_fps = max(24, min(60, int(round(float(num) / max(1.0, float(den))))))
+                    elif raw_fps:
+                        eff_fps = max(24, min(60, int(round(float(raw_fps)))))
+                except Exception:
+                    eff_fps = 24
+            eff_fps = eff_fps or 24
+
             reencode_cmd: list[str] = [ffmpeg, "-y"]
             for vp in valid_paths:
                 reencode_cmd.extend(["-i", str(vp.resolve())])
@@ -199,7 +226,7 @@ class FFmpegService:
             for idx, inf in enumerate(infos):
                 fc_parts.append(
                     f"[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps=24,setsar=1,format=yuv420p[v{idx}]"
+                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,fps={eff_fps},setsar=1,format=yuv420p[v{idx}]"
                 )
                 if inf["has_audio"]:
                     fc_parts.append(
@@ -309,4 +336,131 @@ class FFmpegService:
             return False, f"Không thể trích xuất frame cuối:\n{err_msg}"
         except Exception as exc:
             return False, f"Lỗi khi chạy FFmpeg: {exc}"
+
+    def convert_audio_to_wav(
+        self, audio_path: str, output_wav_path: str, sample_rate: int = 16000
+    ) -> tuple[bool, str]:
+        """Convert arbitrary audio file (.mp3/.wav/.m4a) to 16kHz mono PCM WAV for Lip-Sync."""
+        ffmpeg = self.get_path()
+        if not ffmpeg:
+            return False, "Không tìm thấy FFmpeg để chuyển đổi âm thanh WAV."
+        src = Path(audio_path)
+        if not src.is_file():
+            return False, f"Không tìm thấy tệp âm thanh: {audio_path}"
+        out = Path(output_wav_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(src),
+            "-ac",
+            "1",
+            "-ar",
+            str(int(sample_rate)),
+            "-c:a",
+            "pcm_s16le",
+            str(out),
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                return True, str(out)
+            return False, (res.stderr or "FFmpeg lỗi chuyển đổi WAV").strip()[-400:]
+        except Exception as exc:
+            return False, f"Lỗi FFmpeg WAV: {exc}"
+
+    def normalize_video_duration_for_lipsync(
+        self, video_path: str, target_duration: float, output_path: str
+    ) -> tuple[bool, str]:
+        """Trim or ping-pong extend video smoothly to match dialogue duration for Lip-Sync."""
+        ffmpeg = self.get_path()
+        if not ffmpeg:
+            return False, "Không tìm thấy FFmpeg để chuẩn hóa thời lượng video."
+        src = Path(video_path)
+        if not src.is_file():
+            return False, f"Không tìm thấy video: {video_path}"
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        target_dur = max(0.5, float(target_duration))
+        info = probe_stream_info(str(src), self.config)
+        src_dur = float(info.get("video_duration") or info.get("duration") or 0.0)
+
+        try:
+            if src_dur >= target_dur - 0.05 or src_dur <= 0.1:
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-t",
+                    f"{target_dur:.3f}",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(out),
+                ]
+            else:
+                repeats = min(10, max(2, int(math.ceil(target_dur / src_dur))))
+                split_labels = "".join(f"[s{i}]" for i in range(repeats))
+                fc = [f"[0:v]split={repeats}{split_labels}"]
+                concat_ins = []
+                for i in range(repeats):
+                    if i % 2 == 1:
+                        fc.append(f"[s{i}]reverse,setpts=PTS-STARTPTS[p{i}]")
+                    else:
+                        fc.append(f"[s{i}]setpts=PTS-STARTPTS[p{i}]")
+                    concat_ins.append(f"[p{i}]")
+                fc.append(
+                    f"{''.join(concat_ins)}concat=n={repeats}:v=1:a=0,trim=duration={target_dur:.3f},setpts=PTS-STARTPTS[vout]"
+                )
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-filter_complex",
+                    ";".join(fc),
+                    "-map",
+                    "[vout]",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(out),
+                ]
+
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                return True, str(out)
+            return False, (res.stderr or "FFmpeg lỗi chuẩn hóa thời lượng").strip()[-400:]
+        except Exception as exc:
+            return False, f"Lỗi chuẩn hóa thời lượng Lip-Sync: {exc}"
 

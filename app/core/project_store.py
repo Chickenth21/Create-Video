@@ -63,6 +63,20 @@ def get_project_exports_dir(project_id: str) -> Path:
     return ex_dir
 
 
+def get_project_lipsync_dir(project_id: str) -> Path:
+    """Return directory path for a project's lip-synced talking-head clips."""
+    ls_dir = get_project_dir(project_id) / "lipsync"
+    ls_dir.mkdir(parents=True, exist_ok=True)
+    return ls_dir
+
+
+def get_compilations_dir() -> Path:
+    """Return shared directory for compiled multi-episode feature films."""
+    comp_dir = PROJECTS_DIR / "_compilations"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    return comp_dir
+
+
 def get_project_timeline_path(project_id: str) -> Path:
     """Return path to a project's decoupled timeline.json file."""
     proj_dir = get_project_dir(project_id)

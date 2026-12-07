@@ -8,6 +8,7 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -29,6 +30,8 @@ from app.config import PROJECT_ROOT, AppConfig, resolve_ffmpeg_path, save_config
 from app.providers.base import DEFAULT_VIETNAMESE_VOICES
 from app.providers.comfyui_image_provider import ComfyUIImageProvider
 from app.providers.gemini_image_provider import DEFAULT_IMAGE_MODELS, GeminiImageProvider
+from app.services.comfyui_capability import ComfyUICapabilityService
+from app.services.comfyui_video_service import ComfyUIVideoService
 from app.services.gemini_video_service import DEFAULT_VIDEO_MODELS, GeminiVideoService
 from app.ui.panels._desktop_utils import open_path_safely
 from app.ui.widgets.async_worker import AsyncCallThread
@@ -46,6 +49,7 @@ class SettingsPanel(QWidget):
         self._models_worker: Optional[AsyncCallThread] = None
         self._comfy_test_worker: Optional[AsyncCallThread] = None
         self._comfy_ckpt_worker: Optional[AsyncCallThread] = None
+        self._comfy_vid_test_worker: Optional[AsyncCallThread] = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -91,6 +95,7 @@ class SettingsPanel(QWidget):
             'https://aistudio.google.com/apikey</a>'
         )
         hint_lbl.setOpenExternalLinks(True)
+        hint_lbl.setWordWrap(True)
         hint_lbl.setObjectName("MutedLabel")
         api_form.addRow("", hint_lbl)
 
@@ -100,6 +105,15 @@ class SettingsPanel(QWidget):
         )
         self.engine_combo.addItem(
             "Veo generate_videos API (Veo GA / Vertex)", "veo"
+        )
+        self.engine_combo.addItem(
+            "🎬 ComfyUI Wan 2.1 / Wan 2.2 Video (Local / Cloud 0đ)", "comfyui_wan"
+        )
+        self.engine_combo.addItem(
+            "⚡ fal.ai Kling v2.1 I2V (Cloud API nhanh)", "fal_kling"
+        )
+        self.engine_combo.addItem(
+            "⚡ fal.ai Wan 2.1 I2V (Cloud API)", "fal_wan"
         )
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         api_form.addRow("Engine tạo Video:", self.engine_combo)
@@ -161,6 +175,34 @@ class SettingsPanel(QWidget):
             self.default_voice_combo.addItem(label, vid)
         api_form.addRow("Giọng đọc mặc định:", self.default_voice_combo)
 
+        el_row = QHBoxLayout()
+        el_row.setSpacing(8)
+        self.elevenlabs_key_edit = QLineEdit()
+        self.elevenlabs_key_edit.setEchoMode(QLineEdit.Password)
+        self.elevenlabs_key_edit.setPlaceholderText("Tùy chọn — ElevenLabs API Key (hoặc ELEVENLABS_API_KEY)")
+        self.toggle_el_btn = QPushButton("👁 Hiện")
+        self.toggle_el_btn.setCheckable(True)
+        self.toggle_el_btn.toggled.connect(
+            lambda c: self._toggle_echo_visibility(self.elevenlabs_key_edit, self.toggle_el_btn, c)
+        )
+        self.elevenlabs_model_edit = QLineEdit()
+        self.elevenlabs_model_edit.setPlaceholderText("eleven_multilingual_v2")
+        el_row.addWidget(self.elevenlabs_key_edit, 2)
+        el_row.addWidget(self.toggle_el_btn)
+        el_row.addWidget(self.elevenlabs_model_edit, 1)
+        api_form.addRow("ElevenLabs TTS (Tùy chọn):", el_row)
+
+        local_tts_row = QHBoxLayout()
+        local_tts_row.setSpacing(8)
+        self.local_tts_url_edit = QLineEdit()
+        self.local_tts_url_edit.setPlaceholderText("URL Local F5-TTS / VietTTS HTTP (vd: http://127.0.0.1:8000)")
+        self.local_tts_mode_combo = QComboBox()
+        self.local_tts_mode_combo.addItem("F5-TTS FastAPI (multipart)", "f5_fastapi")
+        self.local_tts_mode_combo.addItem("Generic JSON POST /tts", "generic_json")
+        local_tts_row.addWidget(self.local_tts_url_edit, 2)
+        local_tts_row.addWidget(self.local_tts_mode_combo, 1)
+        api_form.addRow("Local Voice Clone (0đ):", local_tts_row)
+
         body_layout.addWidget(api_group)
 
         # 1b. ComfyUI Free High-Quality Anime Card
@@ -203,30 +245,67 @@ class SettingsPanel(QWidget):
         comfy_form.addRow("Checkpoint (Model):", ckpt_row)
 
         sdxl_row = QHBoxLayout()
-        sdxl_row.setSpacing(10)
+        sdxl_row.setSpacing(6)
         self.comfyui_steps_spin = QSpinBox()
         self.comfyui_steps_spin.setRange(10, 60)
-        self.comfyui_steps_spin.setMinimumWidth(80)
+        self.comfyui_steps_spin.setMinimumWidth(68)
         self.comfyui_cfg_spin = QDoubleSpinBox()
         self.comfyui_cfg_spin.setRange(1.0, 15.0)
         self.comfyui_cfg_spin.setSingleStep(0.5)
         self.comfyui_cfg_spin.setDecimals(1)
-        self.comfyui_cfg_spin.setMinimumWidth(80)
+        self.comfyui_cfg_spin.setMinimumWidth(68)
         self.comfyui_ipa_spin = QDoubleSpinBox()
         self.comfyui_ipa_spin.setRange(0.0, 1.0)
         self.comfyui_ipa_spin.setSingleStep(0.05)
         self.comfyui_ipa_spin.setDecimals(2)
-        self.comfyui_ipa_spin.setMinimumWidth(84)
+        self.comfyui_ipa_spin.setMinimumWidth(72)
         sdxl_row.addWidget(QLabel("Steps:"))
         sdxl_row.addWidget(self.comfyui_steps_spin)
-        sdxl_row.addSpacing(12)
+        sdxl_row.addSpacing(8)
         sdxl_row.addWidget(QLabel("CFG:"))
         sdxl_row.addWidget(self.comfyui_cfg_spin)
-        sdxl_row.addSpacing(12)
-        sdxl_row.addWidget(QLabel("Độ khóa mặt IP-Adapter:"))
+        sdxl_row.addSpacing(8)
+        sdxl_row.addWidget(QLabel("Khóa mặt IP-Adapter:"))
         sdxl_row.addWidget(self.comfyui_ipa_spin)
         sdxl_row.addStretch()
         comfy_form.addRow("Tham số vẽ (SDXL):", sdxl_row)
+
+        lora_row = QHBoxLayout()
+        lora_row.setSpacing(8)
+        self.comfyui_lora_combo = QComboBox()
+        self.comfyui_lora_combo.setEditable(True)
+        if self.comfyui_lora_combo.lineEdit() is not None:
+            self.comfyui_lora_combo.lineEdit().setPlaceholderText(
+                "Tùy chọn: tên file LoRA (vd: hanfu_xianxia_v2.safetensors)"
+            )
+        self.comfyui_lora_weight_spin = QDoubleSpinBox()
+        self.comfyui_lora_weight_spin.setRange(0.0, 1.5)
+        self.comfyui_lora_weight_spin.setSingleStep(0.05)
+        self.comfyui_lora_weight_spin.setDecimals(2)
+        self.comfyui_lora_weight_spin.setMinimumWidth(80)
+        lora_row.addWidget(self.comfyui_lora_combo, 1)
+        lora_row.addWidget(QLabel("LoRA Weight:"))
+        lora_row.addWidget(self.comfyui_lora_weight_spin)
+        comfy_form.addRow("LoRA Phong cách:", lora_row)
+
+        face_row = QHBoxLayout()
+        face_row.setSpacing(8)
+        self.comfyui_face_mode_combo = QComboBox()
+        self.comfyui_face_mode_combo.addItem("Tự động (FaceID → InstantID → IPAdapter)", "auto")
+        self.comfyui_face_mode_combo.addItem("FaceID Plus v2", "faceid_plus_v2")
+        self.comfyui_face_mode_combo.addItem("InstantID (Siêu khóa mặt)", "instantid")
+        self.comfyui_face_mode_combo.addItem("IP-Adapter Plus", "ipadapter_plus")
+        self.comfyui_face_weight_spin = QDoubleSpinBox()
+        self.comfyui_face_weight_spin.setRange(0.0, 1.5)
+        self.comfyui_face_weight_spin.setSingleStep(0.05)
+        self.comfyui_face_weight_spin.setDecimals(2)
+        self.comfyui_face_weight_spin.setMinimumWidth(72)
+        self.comfyui_facedetailer_chk = QCheckBox("Bật FaceDetailer (GPU ≥ 8GB)")
+        face_row.addWidget(self.comfyui_face_mode_combo, 1)
+        face_row.addWidget(QLabel("Face Weight:"))
+        face_row.addWidget(self.comfyui_face_weight_spin)
+        comfy_form.addRow("Chế độ Khóa mặt:", face_row)
+        comfy_form.addRow("", self.comfyui_facedetailer_chk)
 
         comfy_hint = QLabel(
             "Miễn phí 100% — Không cần Billing: Chạy file tools/comfyui/ComfyUI_Anime_Colab_Free.ipynb "
@@ -238,6 +317,101 @@ class SettingsPanel(QWidget):
         comfy_form.addRow("", comfy_hint)
 
         body_layout.addWidget(comfy_group)
+
+        # 1c. ComfyUI Wan & fal.ai Video Engine Card
+        comfy_vid_group = QGroupBox("Video AI Chuyên sâu (ComfyUI Wan 2.1/2.2 Cloud 0đ && fal.ai Kling)")
+        comfy_vid_form = QFormLayout(comfy_vid_group)
+        comfy_vid_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        comfy_vid_form.setSpacing(10)
+
+        vid_url_row = QHBoxLayout()
+        vid_url_row.setSpacing(8)
+        self.comfyui_video_url_edit = QLineEdit()
+        self.comfyui_video_url_edit.setPlaceholderText(
+            "Để trống = dùng chung ComfyUI URL ở trên (hoặc dán link RunPod/Colab Wan riêng)"
+        )
+        self.comfy_vid_test_btn = QPushButton("🔌 Kiểm tra Wan/Lip-Sync")
+        self.comfy_vid_test_btn.setProperty("variant", "soft")
+        self.comfy_vid_test_btn.setCursor(Qt.PointingHandCursor)
+        self.comfy_vid_test_btn.clicked.connect(self._test_comfyui_video)
+        vid_url_row.addWidget(self.comfyui_video_url_edit, 1)
+        vid_url_row.addWidget(self.comfy_vid_test_btn)
+        comfy_vid_form.addRow("ComfyUI Video URL:", vid_url_row)
+
+        wan_model_row = QHBoxLayout()
+        wan_model_row.setSpacing(8)
+        self.comfyui_wan_model_combo = QComboBox()
+        self.comfyui_wan_model_combo.setEditable(True)
+        for m in (
+            "wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors",
+            "wan2.1_i2v_720p_14B_fp8_e4m3fn.safetensors",
+            "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+        ):
+            self.comfyui_wan_model_combo.addItem(m)
+        self.comfyui_wan_preset_combo = QComboBox()
+        self.comfyui_wan_preset_combo.addItem("Wan 2.1 I2V (CLIP Vision)", "wan21_i2v")
+        self.comfyui_wan_preset_combo.addItem("Wan 2.2 I2V", "wan22_i2v")
+        wan_model_row.addWidget(self.comfyui_wan_model_combo, 2)
+        wan_model_row.addWidget(self.comfyui_wan_preset_combo, 1)
+        comfy_vid_form.addRow("Model & Kiểu Wan:", wan_model_row)
+
+        wan_param_row = QHBoxLayout()
+        wan_param_row.setSpacing(8)
+        self.comfyui_wan_steps_spin = QSpinBox()
+        self.comfyui_wan_steps_spin.setRange(4, 60)
+        self.comfyui_wan_cfg_spin = QDoubleSpinBox()
+        self.comfyui_wan_cfg_spin.setRange(1.0, 15.0)
+        self.comfyui_wan_cfg_spin.setSingleStep(0.5)
+        self.comfyui_wan_shift_spin = QDoubleSpinBox()
+        self.comfyui_wan_shift_spin.setRange(1.0, 20.0)
+        self.comfyui_wan_shift_spin.setSingleStep(0.5)
+        wan_param_row.addWidget(QLabel("Steps:"))
+        wan_param_row.addWidget(self.comfyui_wan_steps_spin)
+        wan_param_row.addWidget(QLabel("CFG:"))
+        wan_param_row.addWidget(self.comfyui_wan_cfg_spin)
+        wan_param_row.addWidget(QLabel("Flow Shift:"))
+        wan_param_row.addWidget(self.comfyui_wan_shift_spin)
+        wan_param_row.addStretch()
+        comfy_vid_form.addRow("Tham số Wan:", wan_param_row)
+
+        fal_vid_row = QHBoxLayout()
+        fal_vid_row.setSpacing(8)
+        self.fal_video_model_combo = QComboBox()
+        self.fal_video_model_combo.setEditable(True)
+        for m in (
+            "fal-ai/kling-video/v2.1/standard/image-to-video",
+            "fal-ai/wan-i2v",
+            "fal-ai/kling-video/v1.6/pro/image-to-video",
+        ):
+            self.fal_video_model_combo.addItem(m)
+        self.fal_start_end_model_combo = QComboBox()
+        self.fal_start_end_model_combo.setEditable(True)
+        for m in (
+            "fal-ai/kling-video/v1.6/pro/image-to-video",
+            "fal-ai/wan-flf2v",
+        ):
+            self.fal_start_end_model_combo.addItem(m)
+        fal_vid_row.addWidget(QLabel("I2V:"))
+        fal_vid_row.addWidget(self.fal_video_model_combo, 1)
+        fal_vid_row.addWidget(QLabel("Start-End:"))
+        fal_vid_row.addWidget(self.fal_start_end_model_combo, 1)
+        comfy_vid_form.addRow("Model fal.ai Video:", fal_vid_row)
+
+        ls_row = QHBoxLayout()
+        ls_row.setSpacing(8)
+        self.lipsync_backend_combo = QComboBox()
+        self.lipsync_backend_combo.addItem("ComfyUI LatentSync (Miễn phí 0đ)", "comfyui_latentsync")
+        self.lipsync_backend_combo.addItem("fal.ai LatentSync (API nhanh)", "fal_latentsync")
+        self.fal_lipsync_model_combo = QComboBox()
+        self.fal_lipsync_model_combo.setEditable(True)
+        for m in ("fal-ai/latentsync", "fal-ai/sync-lipsync"):
+            self.fal_lipsync_model_combo.addItem(m)
+        ls_row.addWidget(self.lipsync_backend_combo, 1)
+        ls_row.addWidget(QLabel("fal Model:"))
+        ls_row.addWidget(self.fal_lipsync_model_combo, 1)
+        comfy_vid_form.addRow("Lip-Sync Backend:", ls_row)
+
+        body_layout.addWidget(comfy_vid_group)
 
         # 2. Local System & Performance Card
         sys_group = QGroupBox("Lưu trữ, Hàng đợi && FFmpeg cục bộ")
@@ -263,15 +437,15 @@ class SettingsPanel(QWidget):
         perf_row.setSpacing(8)
         self.concurrent_spin = QSpinBox()
         self.concurrent_spin.setRange(1, 5)
-        self.concurrent_spin.setMinimumWidth(86)
+        self.concurrent_spin.setMinimumWidth(72)
         self.poll_spin = QSpinBox()
         self.poll_spin.setRange(3, 60)
         self.poll_spin.setSuffix(" giây")
-        self.poll_spin.setMinimumWidth(114)
-        perf_row.addWidget(QLabel("Số luồng chạy song song:"))
+        self.poll_spin.setMinimumWidth(92)
+        perf_row.addWidget(QLabel("Luồng song song:"))
         perf_row.addWidget(self.concurrent_spin)
-        perf_row.addSpacing(20)
-        perf_row.addWidget(QLabel("Chu kỳ kiểm tra tiến độ:"))
+        perf_row.addSpacing(8)
+        perf_row.addWidget(QLabel("Chu kỳ kiểm tra:"))
         perf_row.addWidget(self.poll_spin)
         perf_row.addStretch()
         sys_form.addRow("Hiệu năng hàng đợi:", perf_row)
@@ -350,6 +524,28 @@ class SettingsPanel(QWidget):
         body_layout.addWidget(music_group)
         body_layout.addStretch()
 
+        for cb in (
+            self.engine_combo,
+            self.model_combo,
+            self.image_provider_combo,
+            self.pollinations_model_combo,
+            self.image_model_combo,
+            self.default_voice_combo,
+            self.local_tts_mode_combo,
+            self.comfyui_ckpt_combo,
+            self.comfyui_lora_combo,
+            self.comfyui_face_mode_combo,
+            self.comfyui_wan_model_combo,
+            self.comfyui_wan_preset_combo,
+            self.fal_video_model_combo,
+            self.fal_start_end_model_combo,
+            self.lipsync_backend_combo,
+            self.fal_lipsync_model_combo,
+            self.music_model_combo,
+        ):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(10)
+
         scroll.setWidget(content)
         root.addWidget(scroll, 1)
 
@@ -389,12 +585,43 @@ class SettingsPanel(QWidget):
         self.comfyui_steps_spin.setValue(cfg.comfyui_steps)
         self.comfyui_cfg_spin.setValue(cfg.comfyui_cfg)
         self.comfyui_ipa_spin.setValue(cfg.comfyui_ipadapter_weight)
+        self.comfyui_lora_combo.setCurrentText(getattr(cfg, "comfyui_lora_name", "") or "")
+        self.comfyui_lora_weight_spin.setValue(float(getattr(cfg, "comfyui_lora_weight", 0.75)))
+        f_idx = self.comfyui_face_mode_combo.findData(getattr(cfg, "comfyui_face_mode", "auto"))
+        self.comfyui_face_mode_combo.setCurrentIndex(f_idx if f_idx >= 0 else 0)
+        self.comfyui_face_weight_spin.setValue(float(getattr(cfg, "comfyui_face_weight", 0.70)))
+        self.comfyui_facedetailer_chk.setChecked(bool(getattr(cfg, "comfyui_enable_facedetailer", False)))
+        self.comfyui_video_url_edit.setText(getattr(cfg, "comfyui_video_url", "") or "")
+        self.comfyui_wan_model_combo.setCurrentText(
+            getattr(cfg, "comfyui_wan_model", "wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors")
+        )
+        wp_idx = self.comfyui_wan_preset_combo.findData(getattr(cfg, "comfyui_wan_preset", "wan21_i2v"))
+        self.comfyui_wan_preset_combo.setCurrentIndex(wp_idx if wp_idx >= 0 else 0)
+        self.comfyui_wan_steps_spin.setValue(int(getattr(cfg, "comfyui_wan_steps", 20)))
+        self.comfyui_wan_cfg_spin.setValue(float(getattr(cfg, "comfyui_wan_cfg", 6.0)))
+        self.comfyui_wan_shift_spin.setValue(float(getattr(cfg, "comfyui_wan_shift", 8.0)))
+        self.fal_video_model_combo.setCurrentText(
+            getattr(cfg, "fal_video_model", "fal-ai/kling-video/v2.1/standard/image-to-video")
+        )
+        self.fal_start_end_model_combo.setCurrentText(
+            getattr(cfg, "fal_start_end_model", "fal-ai/kling-video/v1.6/pro/image-to-video")
+        )
+        ls_idx = self.lipsync_backend_combo.findData(getattr(cfg, "lipsync_backend", "comfyui_latentsync"))
+        self.lipsync_backend_combo.setCurrentIndex(ls_idx if ls_idx >= 0 else 0)
+        self.fal_lipsync_model_combo.setCurrentText(
+            getattr(cfg, "fal_lipsync_model", "fal-ai/latentsync")
+        )
         self.image_model_combo.setCurrentText(cfg.image_model)
         self.helper_model_edit.setText(cfg.prompt_helper_model)
         self.tts_model_edit.setText(cfg.tts_model)
         v_idx = self.default_voice_combo.findData(cfg.default_voice_id)
         if v_idx >= 0:
             self.default_voice_combo.setCurrentIndex(v_idx)
+        self.elevenlabs_key_edit.setText(getattr(cfg, "elevenlabs_api_key", "") or "")
+        self.elevenlabs_model_edit.setText(getattr(cfg, "elevenlabs_model_id", "eleven_multilingual_v2") or "eleven_multilingual_v2")
+        self.local_tts_url_edit.setText(getattr(cfg, "local_tts_url", "") or "")
+        lt_idx = self.local_tts_mode_combo.findData(getattr(cfg, "local_tts_mode", "f5_fastapi"))
+        self.local_tts_mode_combo.setCurrentIndex(lt_idx if lt_idx >= 0 else 0)
         self.output_dir_edit.setText(cfg.output_dir)
         self.concurrent_spin.setValue(cfg.max_concurrent)
         self.poll_spin.setValue(cfg.poll_interval)
@@ -433,6 +660,7 @@ class SettingsPanel(QWidget):
             "_models_worker",
             "_comfy_test_worker",
             "_comfy_ckpt_worker",
+            "_comfy_vid_test_worker",
         ):
             worker = getattr(self, attr, None)
             if worker is not None:
@@ -465,11 +693,33 @@ class SettingsPanel(QWidget):
             comfyui_steps=self.comfyui_steps_spin.value(),
             comfyui_cfg=self.comfyui_cfg_spin.value(),
             comfyui_ipadapter_weight=self.comfyui_ipa_spin.value(),
+            comfyui_lora_name=self.comfyui_lora_combo.currentText().strip(),
+            comfyui_lora_weight=self.comfyui_lora_weight_spin.value(),
+            comfyui_face_mode=str(self.comfyui_face_mode_combo.currentData() or "auto"),
+            comfyui_face_weight=self.comfyui_face_weight_spin.value(),
+            comfyui_enable_facedetailer=self.comfyui_facedetailer_chk.isChecked(),
+            comfyui_video_url=self.comfyui_video_url_edit.text().strip(),
+            comfyui_wan_model=self.comfyui_wan_model_combo.currentText().strip()
+            or "wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors",
+            comfyui_wan_preset=str(self.comfyui_wan_preset_combo.currentData() or "wan21_i2v"),
+            comfyui_wan_steps=self.comfyui_wan_steps_spin.value(),
+            comfyui_wan_cfg=self.comfyui_wan_cfg_spin.value(),
+            comfyui_wan_shift=self.comfyui_wan_shift_spin.value(),
             prompt_helper_model=self.helper_model_edit.text().strip() or "gemini-3.5-flash",
             tts_model=self.tts_model_edit.text().strip() or "gemini-2.5-flash-preview-tts",
             default_voice_id=str(self.default_voice_combo.currentData() or "vi-VN-NamMinhNeural"),
+            elevenlabs_api_key=self.elevenlabs_key_edit.text().strip(),
+            elevenlabs_model_id=self.elevenlabs_model_edit.text().strip() or "eleven_multilingual_v2",
+            local_tts_url=self.local_tts_url_edit.text().strip(),
+            local_tts_mode=str(self.local_tts_mode_combo.currentData() or "f5_fastapi"),
             music_model=self.music_model_combo.currentText().strip() or "lyria-3-clip-preview",
             fal_api_key=self.fal_key_edit.text().strip(),
+            fal_video_model=self.fal_video_model_combo.currentText().strip()
+            or "fal-ai/kling-video/v2.1/standard/image-to-video",
+            fal_start_end_model=self.fal_start_end_model_combo.currentText().strip()
+            or "fal-ai/kling-video/v1.6/pro/image-to-video",
+            lipsync_backend=str(self.lipsync_backend_combo.currentData() or "comfyui_latentsync"),
+            fal_lipsync_model=self.fal_lipsync_model_combo.currentText().strip() or "fal-ai/latentsync",
             suno_api_base=self.suno_base_edit.text().strip(),
             suno_api_key=self.suno_key_edit.text().strip(),
             local_acestep_cmd=self.local_acestep_edit.text().strip(),
@@ -578,14 +828,24 @@ class SettingsPanel(QWidget):
         self.comfy_ckpt_btn.setText("⏳ Đang tải...")
 
         provider = ComfyUIImageProvider(temp_cfg)
-        self._comfy_ckpt_worker = AsyncCallThread(provider.list_checkpoints, parent=self)
+
+        def fetch_models() -> tuple[list[str], list[str]]:
+            caps = ComfyUICapabilityService.probe(temp_cfg.comfyui_url, timeout=10, force_refresh=True)
+            ckpts = caps.checkpoints or provider.list_checkpoints(force_refresh=True)
+            return ckpts, caps.loras
+
+        self._comfy_ckpt_worker = AsyncCallThread(fetch_models, parent=self)
         self._comfy_ckpt_worker.finished_ok.connect(self._on_comfy_ckpts_loaded)
         self._comfy_ckpt_worker.finished_err.connect(self._on_comfy_ckpts_err)
         self._comfy_ckpt_worker.start()
 
-    def _on_comfy_ckpts_loaded(self, checkpoints: list[str]) -> None:
+    def _on_comfy_ckpts_loaded(self, payload: object) -> None:
         self.comfy_ckpt_btn.setEnabled(True)
         self.comfy_ckpt_btn.setText("🔄 Tải Checkpoint")
+        if isinstance(payload, tuple) and len(payload) == 2:
+            checkpoints, loras = payload
+        else:
+            checkpoints, loras = list(payload or []), []
         current = self.comfyui_ckpt_combo.currentText().strip()
         self.comfyui_ckpt_combo.clear()
         self.comfyui_ckpt_combo.addItem("")
@@ -593,6 +853,15 @@ class SettingsPanel(QWidget):
             self.comfyui_ckpt_combo.addItem(ckpt)
         if current:
             self.comfyui_ckpt_combo.setCurrentText(current)
+
+        cur_lora = self.comfyui_lora_combo.currentText().strip()
+        self.comfyui_lora_combo.clear()
+        self.comfyui_lora_combo.addItem("")
+        for lora in loras:
+            self.comfyui_lora_combo.addItem(lora)
+        if cur_lora:
+            self.comfyui_lora_combo.setCurrentText(cur_lora)
+
         if not checkpoints:
             QMessageBox.warning(
                 self,
@@ -604,6 +873,29 @@ class SettingsPanel(QWidget):
         self.comfy_ckpt_btn.setEnabled(True)
         self.comfy_ckpt_btn.setText("🔄 Tải Checkpoint")
         QMessageBox.warning(self, "Lỗi tải Checkpoint ComfyUI", err)
+
+    def _test_comfyui_video(self) -> None:
+        if self._comfy_vid_test_worker is not None and self._comfy_vid_test_worker.isRunning():
+            return
+        temp_cfg = self._build_temp_config()
+        self.comfy_vid_test_btn.setEnabled(False)
+        self.comfy_vid_test_btn.setText("⏳ Đang kiểm tra...")
+        svc = ComfyUIVideoService(temp_cfg)
+        self._comfy_vid_test_worker = AsyncCallThread(svc.test_connection, parent=self)
+        self._comfy_vid_test_worker.finished_ok.connect(self._on_comfy_vid_test_done)
+        self._comfy_vid_test_worker.finished_err.connect(
+            lambda err: self._on_comfy_vid_test_done((False, err))
+        )
+        self._comfy_vid_test_worker.start()
+
+    def _on_comfy_vid_test_done(self, result: tuple[bool, str]) -> None:
+        self.comfy_vid_test_btn.setEnabled(True)
+        self.comfy_vid_test_btn.setText("🔌 Kiểm tra Wan/Lip-Sync")
+        ok, msg = result
+        if ok:
+            QMessageBox.information(self, "ComfyUI Video sẵn sàng", msg)
+        else:
+            QMessageBox.warning(self, "Kiểm tra ComfyUI Video", msg)
 
     def _open_comfyui_tools(self) -> None:
         tools_dir = PROJECT_ROOT / "tools" / "comfyui"
@@ -637,8 +929,14 @@ class SettingsPanel(QWidget):
         if updated.comfyui_url and not updated.comfyui_url.startswith(("http://", "https://")):
             QMessageBox.warning(self, "URL không hợp lệ", "URL ComfyUI phải bắt đầu bằng http:// hoặc https://")
             return
+        if updated.comfyui_video_url and not updated.comfyui_video_url.startswith(("http://", "https://")):
+            QMessageBox.warning(self, "URL không hợp lệ", "ComfyUI Video URL phải bắt đầu bằng http:// hoặc https://")
+            return
         if updated.suno_api_base and not updated.suno_api_base.startswith(("http://", "https://")):
             QMessageBox.warning(self, "URL không hợp lệ", "Suno API Base URL phải bắt đầu bằng http:// hoặc https://")
+            return
+        if updated.local_tts_url and not updated.local_tts_url.startswith(("http://", "https://")):
+            QMessageBox.warning(self, "URL không hợp lệ", "Local TTS URL phải bắt đầu bằng http:// hoặc https://")
             return
         try:
             save_config(updated)

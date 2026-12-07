@@ -21,7 +21,9 @@ from PIL import Image, ImageDraw, ImageFont
 from app.config import AppConfig, PROJECT_ROOT, resolve_ffprobe_path
 from app.core.timeline import EditTimeline, TimelineClip
 from app.providers.tts_provider import split_text_to_timed_segments
-from app.services.ffmpeg_service import FFmpegService, escape_concat_path
+from app.services.comfyui_capability import ComfyUICapabilityService
+from app.services.comfyui_video_service import ComfyUIVideoService
+from app.services.ffmpeg_service import FFmpegService, escape_concat_path, stage_ascii_file
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +187,124 @@ def render_hud_overlay_cropped(
     return str(output_path), crop_box[0], crop_box[1]
 
 
+def render_character_intro_png(
+    name: str,
+    title: str,
+    width: int,
+    height: int,
+    output_path: Path,
+) -> tuple[str, int, int]:
+    """Render ornate lower-left character intro card PNG and return (path, overlay_x, overlay_y)."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_name = (name or "").strip()
+    clean_title = (title or "").strip()
+
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    font_path = _find_vietnamese_font()
+    name_size = max(24, int(round(height * 0.030)))
+    title_size = max(16, int(round(height * 0.019)))
+    if font_path:
+        name_font: ImageFont.ImageFont = ImageFont.truetype(font_path, name_size)
+        title_font: ImageFont.ImageFont = ImageFont.truetype(font_path, title_size)
+    else:
+        name_font = ImageFont.load_default()
+        title_font = ImageFont.load_default()
+
+    max_text_w = max(240, int(width * 0.62))
+    name_lines = _wrap_text_for_width(draw, clean_name, name_font, max_text_w)[:2] or [clean_name]
+    title_lines = _wrap_text_for_width(draw, clean_title, title_font, max_text_w)[:2] if clean_title else []
+
+    pad_x = max(18, int(width * 0.025))
+    pad_y = max(14, int(height * 0.015))
+    line_gap = 6
+    bar_w = max(5, int(width * 0.006))
+
+    text_w = 0
+    total_text_h = 0
+    for ln in name_lines:
+        bb = draw.textbbox((0, 0), ln, font=name_font)
+        text_w = max(text_w, bb[2] - bb[0])
+        total_text_h += (bb[3] - bb[1]) + line_gap
+    for ln in title_lines:
+        bb = draw.textbbox((0, 0), ln, font=title_font)
+        text_w = max(text_w, bb[2] - bb[0])
+        total_text_h += (bb[3] - bb[1]) + line_gap
+
+    box_w = min(width - 32, text_w + pad_x * 2 + bar_w + 14)
+    box_h = max(48, total_text_h + pad_y * 2 - line_gap)
+    box_x = max(18, int(width * 0.06))
+    box_y = max(24, min(height - box_h - 24, int(height * (0.58 if height > width else 0.72))))
+
+    draw.rounded_rectangle(
+        (box_x, box_y, box_x + box_w, box_y + box_h),
+        radius=10,
+        fill=(10, 14, 24, 215),
+        outline=(245, 158, 11, 220),
+        width=2,
+    )
+    draw.rectangle(
+        (box_x + 8, box_y + 10, box_x + 8 + bar_w, box_y + box_h - 10),
+        fill=(245, 158, 11, 255),
+    )
+
+    cur_y = box_y + pad_y
+    cur_x = box_x + 12 + bar_w + 8
+    for ln in name_lines:
+        bb = draw.textbbox((0, 0), ln, font=name_font)
+        draw.text((cur_x + 1, cur_y + 1), ln, font=name_font, fill=(0, 0, 0, 180))
+        draw.text((cur_x, cur_y), ln, font=name_font, fill=(253, 224, 71, 255))
+        cur_y += (bb[3] - bb[1]) + line_gap
+    for ln in title_lines:
+        bb = draw.textbbox((0, 0), ln, font=title_font)
+        draw.text((cur_x, cur_y), ln, font=title_font, fill=(226, 232, 240, 245))
+        cur_y += (bb[3] - bb[1]) + line_gap
+
+    crop_box = (box_x, box_y, box_x + box_w + 2, box_y + box_h + 2)
+    cropped = canvas.crop(crop_box)
+    cropped.save(output_path, format="PNG")
+    return str(output_path), box_x, box_y
+
+
+def _render_outro_png(outro_text: str, width: int, height: int, output_path: Path) -> str:
+    """Render clean dark outro end-card PNG at exact canvas dimensions."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (width, height), (9, 12, 20))
+    draw = ImageDraw.Draw(img)
+    font_path = _find_vietnamese_font()
+    fsize = max(32, int(round(height * 0.045)))
+    font: ImageFont.ImageFont = ImageFont.truetype(font_path, fsize) if font_path else ImageFont.load_default()
+
+    pad = max(24, int(min(width, height) * 0.06))
+    draw.rounded_rectangle(
+        (pad, pad, width - pad, height - pad),
+        radius=16,
+        outline=(217, 119, 6),
+        width=3,
+    )
+    lines = _wrap_text_for_width(draw, (outro_text or "Còn tiếp...").strip(), font, int(width * 0.78))
+    if not lines:
+        lines = ["Còn tiếp..."]
+    total_h = 0
+    line_heights: list[int] = []
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        lh = max(20, bb[3] - bb[1])
+        line_heights.append(lh)
+        total_h += lh + 12
+    cur_y = max(pad, (height - total_h) // 2)
+    for ln, lh in zip(lines, line_heights):
+        bb = draw.textbbox((0, 0), ln, font=font)
+        tw = bb[2] - bb[0]
+        cur_x = max(pad, (width - tw) // 2)
+        draw.text((cur_x + 2, cur_y + 2), ln, font=font, fill=(0, 0, 0))
+        draw.text((cur_x, cur_y), ln, font=font, fill=(250, 204, 21))
+        cur_y += lh + 12
+    img.save(output_path, format="PNG")
+    return str(output_path)
+
+
 def _format_ass_time(seconds: float) -> str:
     total_cs = max(0, int(round(seconds * 100)))
     cs = total_cs % 100
@@ -210,10 +330,10 @@ def _format_srt_time(seconds: float) -> str:
 def _collect_timed_subtitles(
     clips: list[TimelineClip],
     schedule: Optional[list[tuple[float, float, float]]] = None,
-) -> list[tuple[float, float, str]]:
-    """Collect absolute (start_sec, end_sec, text) subtitle events across clips."""
+) -> list[tuple[float, float, str, list[dict[str, Any]]]]:
+    """Collect absolute (start_sec, end_sec, text, word_timings) events across clips."""
     eff_schedule = schedule if schedule is not None else EditTimeline.compute_schedule_for(clips)
-    events: list[tuple[float, float, str]] = []
+    events: list[tuple[float, float, str, list[dict[str, Any]]]] = []
     for clip, (clip_start, clip_dur, _trans) in zip(clips, eff_schedule):
         cues = clip.subtitle_cues
         if not cues and clip.dialogue.strip():
@@ -223,7 +343,7 @@ def _collect_timed_subtitles(
                 e = min(clip_start + clip_dur - 0.05, clip_start + float(seg["end"]))
                 txt = str(seg["text"]).strip()
                 if txt and e > s + 0.08:
-                    events.append((s, e, txt))
+                    events.append((s, e, txt, []))
             continue
 
         for cue in cues:
@@ -233,8 +353,55 @@ def _collect_timed_subtitles(
             s = clip_start + max(0.0, cue.start)
             e = min(clip_start + clip_dur - 0.04, clip_start + max(cue.start + 0.2, cue.end))
             if e > s + 0.08:
-                events.append((s, e, txt))
+                words = list(getattr(cue, "words", []) or [])
+                events.append((s, e, txt, words))
     return events
+
+
+def _escape_ass_text(text: str) -> str:
+    return (
+        text.replace("{", r"\{")
+        .replace("}", r"\}")
+        .replace("\r", " ")
+        .replace("\n", "\\N")
+    )
+
+
+def _format_karaoke_ass_text(
+    text: str,
+    start_s: float,
+    end_s: float,
+    word_timings: list[dict[str, Any]],
+) -> str:
+    """Format ASS karaoke tags `{\\kf<cs>}` with real word timestamps or weighted fallback."""
+    tokens = [w for w in text.replace("\r", " ").replace("\n", " ").split() if w]
+    if not tokens:
+        return _escape_ass_text(text)
+
+    if word_timings and len(word_timings) == len(tokens):
+        parts: list[str] = []
+        for wt in word_timings:
+            w_txt = _escape_ass_text(str(wt.get("text") or "").strip())
+            if not w_txt:
+                continue
+            cs = max(8, int(round((float(wt.get("end", 0.0)) - float(wt.get("start", 0.0))) * 100)))
+            parts.append(f"{{\\kf{cs}}}{w_txt}")
+        if parts:
+            return " ".join(parts)
+
+    total_cs = max(20, int(round((end_s - start_s) * 100)))
+    weights = [max(2, len(t)) for t in tokens]
+    sum_w = max(1, sum(weights))
+    allocated = 0
+    parts = []
+    for idx, (tok, wt) in enumerate(zip(tokens, weights)):
+        if idx == len(tokens) - 1:
+            cs = max(8, total_cs - allocated)
+        else:
+            cs = max(8, int(round(total_cs * wt / sum_w)))
+            allocated += cs
+        parts.append(f"{{\\kf{cs}}}{_escape_ass_text(tok)}")
+    return " ".join(parts)
 
 
 def generate_ass_subtitles(
@@ -243,7 +410,7 @@ def generate_ass_subtitles(
     clips: Optional[list[TimelineClip]] = None,
     schedule: Optional[list[tuple[float, float, float]]] = None,
 ) -> bool:
-    """Write styled UTF-8 ASS subtitles aligned to the timeline schedule."""
+    """Write styled UTF-8 ASS subtitles with Cinema Glow, Karaoke \\kf, and 9:16 Safe-Zone."""
     target_clips = clips if clips is not None else timeline.clips
     events = _collect_timed_subtitles(target_clips, schedule=schedule)
     if not events:
@@ -252,8 +419,29 @@ def generate_ass_subtitles(
     w = timeline.width
     h = timeline.height
     font_size = max(24, int(round(timeline.subtitle_font_size * (h / 720.0))))
-    margin_v = max(28, int(h * 0.065))
-    margin_lr = max(28, int(w * 0.05))
+    safe_zone = (getattr(timeline, "safe_zone_profile", "none") or "none").strip().lower()
+    if safe_zone == "vertical_social_9x16" and h > w:
+        margin_v = max(48, int(round(h * 0.24)))
+        margin_l = max(24, int(round(w * 0.08)))
+        margin_r = max(48, int(round(w * 0.16)))
+    else:
+        margin_v = max(28, int(h * 0.065))
+        margin_l = max(28, int(w * 0.05))
+        margin_r = margin_l
+
+    sub_style = (getattr(timeline, "subtitle_style", "cinema_glow") or "cinema_glow").strip().lower()
+    if sub_style == "karaoke_word":
+        primary_col = "&H0024BFFF"
+        secondary_col = "&H00FFFFFF"
+        outline_w, shadow_d = 3.2, 2.0
+    elif sub_style == "cinema_glow":
+        primary_col = "&H00F8FAFC"
+        secondary_col = "&H0038D9F5"
+        outline_w, shadow_d = 3.5, 2.5
+    else:
+        primary_col = "&H00FFFFFF"
+        secondary_col = "&H0000FFFF"
+        outline_w, shadow_d = 3.0, 1.5
 
     header = (
         "[Script Info]\n"
@@ -266,21 +454,19 @@ def generate_ass_subtitles(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,Segoe UI,{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,3,1.5,2,{margin_lr},{margin_lr},{margin_v},1\n\n"
+        f"Style: Default,Segoe UI,{font_size},{primary_col},{secondary_col},&H0008080C,&H90000000,"
+        f"-1,0,0,0,100,100,0,0,1,{outline_w},{shadow_d},2,{margin_l},{margin_r},{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     lines = [header]
-    for start_s, end_s, text in events:
-        safe_txt = (
-            text.replace("{", r"\{")
-            .replace("}", r"\}")
-            .replace("\r", " ")
-            .replace("\n", "\\N")
-        )
+    for start_s, end_s, text, word_timings in events:
+        if sub_style == "karaoke_word":
+            body = _format_karaoke_ass_text(text, start_s, end_s, word_timings)
+        else:
+            body = _escape_ass_text(text)
         lines.append(
-            f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},Default,,0,0,0,,{safe_txt}\n"
+            f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},Default,,0,0,0,,{body}\n"
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -301,7 +487,7 @@ def generate_srt_subtitles(
         return False
 
     blocks: list[str] = []
-    for idx, (start_s, end_s, text) in enumerate(events, start=1):
+    for idx, (start_s, end_s, text, _words) in enumerate(events, start=1):
         blocks.append(f"{idx}\n{_format_srt_time(start_s)} --> {_format_srt_time(end_s)}\n{text}\n")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -591,7 +777,9 @@ class AutoEditService:
                 if not ok:
                     return False, err, {}
             else:
-                max_workers = min(4, max(1, os.cpu_count() or 2), total)
+                upscale_m = (getattr(timeline, "upscale_mode", "none") or "none").strip().lower()
+                cap_workers = 2 if upscale_m in ("ffmpeg_hq", "comfyui_rife") else 4
+                max_workers = min(cap_workers, max(1, os.cpu_count() or 2), total)
                 done_count = 0
                 progress_lock = threading.Lock()
                 report(f"Đang xử lý song song {total} cảnh ({max_workers} luồng)...", 10)
@@ -632,25 +820,46 @@ class AutoEditService:
             if check_cancelled():
                 return False, "Đã hủy quá trình dựng phim.", {}
 
-            # Phase 2: Stitch segments with cut / fade / dissolve
+            stitch_clips = list(clips)
+            stitch_segs = list(seg_paths)
+            if getattr(timeline, "outro_enabled", False) and str(getattr(timeline, "outro_text", "") or "").strip():
+                outro_seg = work_dir / "seg_outro.mp4"
+                ok_outro, err_outro = self._render_outro_segment(
+                    ffmpeg, timeline, outro_seg, work_dir, cancel_event=seg_cancel
+                )
+                if ok_outro and outro_seg.is_file():
+                    if stitch_clips:
+                        stitch_clips[-1] = TimelineClip.from_dict(stitch_clips[-1].to_dict())
+                        stitch_clips[-1].transition = "fade"
+                        stitch_clips[-1].transition_duration = 0.4
+                    outro_dur = max(0.8, float(getattr(timeline, "outro_duration", 2.0) or 2.0))
+                    stitch_clips.append(
+                        TimelineClip(shot_id="outro", index=total + 1, source_type="keyframe", duration=outro_dur)
+                    )
+                    stitch_segs.append(outro_seg)
+                elif err_outro:
+                    logger.warning("Outro segment skipped: %s", err_outro)
+
+            # Phase 2: Stitch segments with chunking + -filter_complex_script
             report("Đang ghép các cảnh & áp dụng chuyển cảnh...", 65)
             stitched = work_dir / "stitched.mp4"
-            ok, err, actual_schedule = self._stitch_segments(
+            ok, err, full_schedule = self._stitch_segments(
                 ffmpeg,
                 timeline,
-                clips,
-                seg_paths,
+                stitch_clips,
+                stitch_segs,
                 stitched,
                 work_dir,
                 cancel_event=cancel_event,
             )
+            actual_schedule = full_schedule[: len(clips)]
             if check_cancelled():
                 return False, "Đã hủy quá trình dựng phim.", {}
             if not ok:
                 return False, err, {}
 
-            # Phase 3: Sidecar SRT + Burn ASS Subtitles + BGM Auto-Ducking
-            report("Đang gắn phụ đề, nhạc nền & xuất file hoàn chỉnh...", 85)
+            # Phase 3: Sidecar SRT + Burn ASS Subtitles + LUT + BGM Auto-Ducking
+            report("Đang gắn phụ đề, chỉnh màu LUT, nhạc nền & xuất file...", 85)
             srt_path = out_file.with_suffix(".srt")
             if generate_srt_subtitles(timeline, srt_path, clips=clips, schedule=actual_schedule):
                 artifacts["srt"] = str(srt_path)
@@ -661,8 +870,9 @@ class AutoEditService:
                 and generate_ass_subtitles(timeline, ass_path, clips=clips, schedule=actual_schedule)
             )
             has_bgm = bool(timeline.bgm_path and Path(timeline.bgm_path).is_file())
+            has_lut = bool(getattr(timeline, "lut_path", "") and Path(timeline.lut_path).is_file())
 
-            if has_ass or has_bgm:
+            if has_ass or has_bgm or has_lut:
                 ok, err = self._master_final(
                     ffmpeg=ffmpeg,
                     timeline=timeline,
@@ -672,6 +882,7 @@ class AutoEditService:
                     work_dir=work_dir,
                     has_ass=has_ass,
                     has_bgm=has_bgm,
+                    has_lut=has_lut,
                     cancel_event=cancel_event,
                 )
                 if check_cancelled():
@@ -693,6 +904,73 @@ class AutoEditService:
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
+    def _render_outro_segment(
+        self,
+        ffmpeg: str,
+        timeline: EditTimeline,
+        seg_out: Path,
+        work_dir: Path,
+        cancel_event: Optional[Any] = None,
+    ) -> tuple[bool, str]:
+        w, h, fps = timeline.width, timeline.height, timeline.fps
+        dur = max(0.8, min(6.0, float(getattr(timeline, "outro_duration", 2.0) or 2.0)))
+        outro_png = _render_outro_png(
+            getattr(timeline, "outro_text", "Còn tiếp..."),
+            w,
+            h,
+            work_dir / "outro_card.png",
+        )
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loop",
+            "1",
+            "-t",
+            f"{dur:.3f}",
+            "-i",
+            outro_png,
+            "-f",
+            "lavfi",
+            "-t",
+            f"{dur:.3f}",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-filter_complex",
+            f"[0:v]fps={fps},setsar=1,fade=t=in:st=0:d=0.35,format=yuv420p[vout];"
+            f"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{dur:.3f}[aout]",
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-r",
+            str(fps),
+            "-t",
+            f"{dur:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(seg_out),
+        ]
+        rc, err_txt, cancelled = self._run_ffmpeg(cmd, cancel_event=cancel_event)
+        if cancelled:
+            return False, "Đã hủy Outro."
+        if rc != 0 or not seg_out.is_file() or seg_out.stat().st_size == 0:
+            return False, (err_txt or "").strip()[-400:]
+        return True, ""
+
     def _render_segment(
         self,
         ffmpeg: str,
@@ -708,6 +986,30 @@ class AutoEditService:
         frames = max(fps, int(round(dur * fps)))
         exact_dur = frames / float(fps)
 
+        upscale_mode = (getattr(timeline, "upscale_mode", "none") or "none").strip().lower()
+        effective_media = clip.media_path
+
+        # Optional ComfyUI RIFE 60fps upscale for AI video clips
+        if clip.source_type == "video" and upscale_mode == "comfyui_rife":
+            try:
+                base_vid_url = self.config.comfyui_video_url or self.config.comfyui_url
+                caps = ComfyUICapabilityService.probe(base_vid_url, timeout=5)
+                if caps.reachable and caps.has_rife:
+                    rife_out = work_dir / f"rife_{idx:03d}.mp4"
+                    ComfyUIVideoService(self.config).upscale_rife(
+                        Path(clip.media_path), rife_out, target_fps=fps, cancel_event=cancel_event
+                    )
+                    if rife_out.is_file() and rife_out.stat().st_size > 0:
+                        effective_media = str(rife_out)
+                else:
+                    upscale_mode = "ffmpeg_hq"
+            except Exception as exc:
+                logger.warning("ComfyUI RIFE skipped for clip #%s (%s); using ffmpeg_hq.", clip.index, exc)
+                upscale_mode = "ffmpeg_hq"
+
+        staged_media = stage_ascii_file(Path(effective_media), work_dir, f"src_{idx:03d}")
+        media_input_str = str(staged_media)
+
         cmd: list[str] = [ffmpeg, "-y"]
         v_filters: list[str] = []
         speed = 1.0
@@ -715,13 +1017,13 @@ class AutoEditService:
         if clip.source_type == "keyframe":
             kb = clip.ken_burns if clip.ken_burns in ("none", "zoom_in", "zoom_out", "pan_left", "pan_right") else "zoom_in"
             if kb == "none":
-                cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", clip.media_path])
+                cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", media_input_str])
                 v_filters.append(
                     f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}"
                 )
             else:
                 up_w, up_h = w * 2, h * 2
-                cmd.extend(["-i", clip.media_path])
+                cmd.extend(["-i", media_input_str])
                 v_filters.append(
                     f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,crop={up_w}:{up_h}"
                 )
@@ -755,14 +1057,14 @@ class AutoEditService:
             trim_end = max(0.0, float(clip.trim_end or 0.0))
             if trim_start > 0:
                 cmd.extend(["-ss", f"{trim_start:.3f}"])
-            actual_dur = probe_media_duration(clip.media_path, self.config)
+            actual_dur = probe_media_duration(str(staged_media), self.config)
             if actual_dur > 0:
                 effective_src = max(0.25, actual_dur - trim_start - trim_end)
                 if trim_start > 0 or trim_end > 0:
                     cmd.extend(["-t", f"{effective_src:.6f}"])
             else:
                 effective_src = exact_dur
-            cmd.extend(["-i", clip.media_path])
+            cmd.extend(["-i", media_input_str])
 
             speed = max(0.25, min(4.0, float(clip.speed or 1.0)))
             played_src = effective_src / speed
@@ -770,8 +1072,14 @@ class AutoEditService:
             if abs(speed - 1.0) > 0.01:
                 v_filters.append(f"setpts=PTS/{speed:.4f}")
             v_filters.append(
-                f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},setsar=1"
+                f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
             )
+            if upscale_mode == "ffmpeg_hq":
+                v_filters.append(
+                    f"minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                )
+            else:
+                v_filters.append(f"fps={fps}")
             if played_src < exact_dur - 0.05:
                 pad_d = round(exact_dur - played_src + 0.1, 3)
                 v_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_d:.3f}")
@@ -781,11 +1089,24 @@ class AutoEditService:
         has_src_audio = (
             not has_tts
             and clip.source_type == "video"
-            and _media_has_audio(clip.media_path, self.config)
+            and _media_has_audio(str(staged_media), self.config)
         )
 
         # Input index tracking
         next_input_idx = 1
+
+        vfx_input_idx: Optional[int] = None
+        vfx_raw = str(getattr(clip, "vfx_overlay_path", "") or "")
+        if vfx_raw and Path(vfx_raw).is_file():
+            staged_vfx = stage_ascii_file(Path(vfx_raw), work_dir, f"vfx_{idx:03d}")
+            vfx_ext = staged_vfx.suffix.lower()
+            if vfx_ext in (".png", ".jpg", ".jpeg", ".webp"):
+                cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", str(staged_vfx)])
+            else:
+                cmd.extend(["-stream_loop", "-1", "-t", f"{exact_dur:.6f}", "-i", str(staged_vfx)])
+            vfx_input_idx = next_input_idx
+            next_input_idx += 1
+
         hud_input_idx: Optional[int] = None
         hud_x, hud_y = 0, 0
         if timeline.burn_hud and clip.hud_text.strip():
@@ -795,9 +1116,26 @@ class AutoEditService:
             hud_input_idx = next_input_idx
             next_input_idx += 1
 
+        intro_input_idx: Optional[int] = None
+        intro_x, intro_y = 0, 0
+        intro_name = str(getattr(clip, "intro_card_name", "") or "").strip()
+        if intro_name:
+            intro_png = work_dir / f"intro_{idx:03d}.png"
+            intro_path, intro_x, intro_y = render_character_intro_png(
+                intro_name,
+                str(getattr(clip, "intro_card_title", "") or ""),
+                w,
+                h,
+                intro_png,
+            )
+            cmd.extend(["-loop", "1", "-t", f"{exact_dur:.6f}", "-i", intro_path])
+            intro_input_idx = next_input_idx
+            next_input_idx += 1
+
         audio_input_idx: Optional[int] = None
         if has_tts:
-            cmd.extend(["-i", clip.audio_path])
+            staged_tts = stage_ascii_file(Path(clip.audio_path), work_dir, f"tts_{idx:03d}")
+            cmd.extend(["-i", str(staged_tts)])
             audio_input_idx = next_input_idx
             next_input_idx += 1
         elif not has_src_audio:
@@ -805,20 +1143,53 @@ class AutoEditService:
             audio_input_idx = next_input_idx
             next_input_idx += 1
 
+        sfx_input_idx: Optional[int] = None
+        sfx_raw = str(getattr(clip, "sfx_path", "") or "")
+        if sfx_raw and Path(sfx_raw).is_file():
+            staged_sfx = stage_ascii_file(Path(sfx_raw), work_dir, f"sfx_{idx:03d}")
+            cmd.extend(["-i", str(staged_sfx)])
+            sfx_input_idx = next_input_idx
+            next_input_idx += 1
+
         # Build filter_complex
-        fc_parts: list[str] = [f"[0:v]{','.join(v_filters)}[vbase]"]
+        fc_parts: list[str] = [f"[0:v]{','.join(v_filters)}[v0]"]
+        cur_v = "[v0]"
+
+        if vfx_input_idx is not None:
+            bmode = getattr(clip, "vfx_blend_mode", "screen") or "screen"
+            if bmode not in ("screen", "lighten", "overlay"):
+                bmode = "screen"
+            bop = max(0.0, min(1.0, float(getattr(clip, "vfx_opacity", 0.70))))
+            fc_parts.append(
+                f"[{vfx_input_idx}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                f"crop={w}:{h},fps={fps},setsar=1,format=yuv420p[vvfx]"
+            )
+            fc_parts.append(
+                f"{cur_v}[vvfx]blend=all_mode={bmode}:all_opacity={bop:.2f},format=yuv420p[vb]"
+            )
+            cur_v = "[vb]"
+
         if hud_input_idx is not None:
             hud_end = max(0.5, exact_dur - 0.15)
             fc_parts.append(
-                f"[vbase][{hud_input_idx}:v]overlay={hud_x}:{hud_y}:enable='between(t,0.15,{hud_end:.3f})'[vout]"
+                f"{cur_v}[{hud_input_idx}:v]overlay={hud_x}:{hud_y}:enable='between(t,0.15,{hud_end:.3f})'[vhud]"
             )
-        else:
-            fc_parts.append("[vbase]null[vout]")
+            cur_v = "[vhud]"
 
+        if intro_input_idx is not None:
+            intro_end = max(0.6, min(2.8, exact_dur * 0.75))
+            fc_parts.append(
+                f"{cur_v}[{intro_input_idx}:v]overlay={intro_x}:{intro_y}:enable='between(t,0.10,{intro_end:.3f})'[vintro]"
+            )
+            cur_v = "[vintro]"
+
+        fc_parts.append(f"{cur_v}null[vout]")
+
+        base_a_label = "[amain]"
         if has_tts and audio_input_idx is not None:
             fc_parts.append(
                 f"[{audio_input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"apad=whole_dur={exact_dur:.6f},atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS[aout]"
+                f"apad=whole_dur={exact_dur:.6f},atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS{base_a_label}"
             )
         elif has_src_audio:
             src_a_steps = self._build_atempo_chain(speed) if abs(speed - 1.0) > 0.01 else []
@@ -829,12 +1200,32 @@ class AutoEditService:
                 f"atrim=0:{exact_dur:.6f}",
                 "asetpts=PTS-STARTPTS",
             ])
-            fc_parts.append(f"[0:a]{','.join(src_a_steps)}[aout]")
+            fc_parts.append(f"[0:a]{','.join(src_a_steps)}{base_a_label}")
         else:
             fc_parts.append(
                 f"[{audio_input_idx}:a]aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS[aout]"
+                f"atrim=0:{exact_dur:.6f},asetpts=PTS-STARTPTS{base_a_label}"
             )
+
+        if sfx_input_idx is not None:
+            sfx_vol = max(0.0, min(1.5, float(getattr(clip, "sfx_volume", 0.65))))
+            sfx_off_ms = max(0, int(round(float(getattr(clip, "sfx_offset", 0.0)) * 1000)))
+            sfx_steps = [
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=stereo",
+                f"volume={sfx_vol:.2f}",
+            ]
+            if sfx_off_ms > 0:
+                sfx_steps.append(f"adelay={sfx_off_ms}|{sfx_off_ms}")
+            sfx_steps.extend([
+                f"apad=whole_dur={exact_dur:.6f}",
+                f"atrim=0:{exact_dur:.6f}",
+                "asetpts=PTS-STARTPTS",
+            ])
+            fc_parts.append(f"[{sfx_input_idx}:a]{','.join(sfx_steps)}[asfx]")
+            fc_parts.append(f"{base_a_label}[asfx]amix=inputs=2:duration=first:normalize=0[aout]")
+        else:
+            fc_parts.append(f"{base_a_label}anull[aout]")
 
         cmd.extend(
             [
@@ -876,19 +1267,20 @@ class AutoEditService:
             return False, f"Lỗi render cảnh #{clip.index}:\n{err}"
         return True, ""
 
-    def _stitch_segments(
+    def _stitch_single_chunk(
         self,
         ffmpeg: str,
-        timeline: EditTimeline,
+        fps: int,
         clips: list[TimelineClip],
         seg_paths: list[Path],
-        stitched_out: Path,
+        schedule: list[tuple[float, float, float]],
+        out_path: Path,
         work_dir: Path,
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bool, str, list[tuple[float, float, float]]]:
-        schedule = EditTimeline.compute_schedule_for(clips)
+        """Stitch <= 16 uniform segments via fast concat or chunked inline -filter_complex."""
         if len(seg_paths) == 1:
-            shutil.copy2(seg_paths[0], stitched_out)
+            shutil.copy2(seg_paths[0], out_path)
             d0 = max(0.5, _probe_video_duration(str(seg_paths[0]), self.config) or schedule[0][1])
             return True, "", [(0.0, d0, 0.0)]
 
@@ -899,31 +1291,16 @@ class AutoEditService:
         ]
 
         if not has_transitions:
-            list_file = work_dir / "concat_list.txt"
-            list_lines = [
-                f"file '{escape_concat_path(sp)}'\n"
-                for sp in seg_paths
-            ]
+            list_file = work_dir / f"{out_path.stem}_concat.txt"
+            list_lines = [f"file '{escape_concat_path(sp)}'\n" for sp in seg_paths]
             list_file.write_text("".join(list_lines), encoding="utf-8")
             rc, err_txt, cancelled = self._run_ffmpeg(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(list_file),
-                    "-c",
-                    "copy",
-                    str(stitched_out),
-                ],
+                [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(out_path)],
                 cancel_event=cancel_event,
             )
             if cancelled:
                 return False, "Đã hủy quá trình dựng phim.", []
-            if rc == 0 and stitched_out.is_file() and stitched_out.stat().st_size > 0:
+            if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
                 actual_sched: list[tuple[float, float, float]] = []
                 cur_t = 0.0
                 for d in seg_v_durs:
@@ -933,9 +1310,7 @@ class AutoEditService:
             err = err_txt.strip()[-500:] or "Lỗi ghép concat"
             return False, f"FFmpeg ghép video thất bại:\n{err}", []
 
-        fps = max(1, int(timeline.fps or 24))
         tb = fps * 1000
-
         cmd: list[str] = [ffmpeg, "-y"]
         for sp in seg_paths:
             cmd.extend(["-i", sp.name])
@@ -1016,17 +1391,97 @@ class AutoEditService:
                 "aac",
                 "-b:a",
                 "192k",
-                stitched_out.name,
+                out_path.name,
             ]
         )
 
         rc, err_txt, cancelled = self._run_ffmpeg(cmd, cwd=str(work_dir), cancel_event=cancel_event)
         if cancelled:
             return False, "Đã hủy quá trình dựng phim.", []
-        if rc != 0 or not stitched_out.is_file() or stitched_out.stat().st_size == 0:
+        if rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
             err = err_txt.strip()[-600:] or "Không rõ lỗi"
-            return False, f"Lỗi ghép chuyển cảnh (xfade):\n{err}", []
+            return False, f"Lỗi ghép chuyển cảnh ({out_path.name}):\n{err}", []
         return True, "", actual_sched
+
+    def _stitch_segments(
+        self,
+        ffmpeg: str,
+        timeline: EditTimeline,
+        clips: list[TimelineClip],
+        seg_paths: list[Path],
+        stitched_out: Path,
+        work_dir: Path,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[bool, str, list[tuple[float, float, float]]]:
+        schedule = EditTimeline.compute_schedule_for(clips)
+        fps = max(1, int(timeline.fps or 24))
+        chunk_size = 16
+
+        if len(seg_paths) <= chunk_size or not any(t > 0.0 for _, _, t in schedule[:-1]):
+            return self._stitch_single_chunk(
+                ffmpeg, fps, clips, seg_paths, schedule, stitched_out, work_dir, cancel_event
+            )
+
+        # Hierarchically stitch chunks of 16 segments so 120-shot timelines never overflow RAM or CLI length
+        chunk_files: list[Path] = []
+        chunk_virtual_clips: list[TimelineClip] = []
+        chunk_rel_schedules: list[list[tuple[float, float, float]]] = []
+
+        for c_idx, start_i in enumerate(range(0, len(seg_paths), chunk_size)):
+            end_i = min(len(seg_paths), start_i + chunk_size)
+            sub_clips = clips[start_i:end_i]
+            sub_segs = seg_paths[start_i:end_i]
+            sub_sched = EditTimeline.compute_schedule_for(sub_clips)
+            c_out = work_dir / f"chunk_{c_idx:03d}.mp4"
+            ok, err, rel_sched = self._stitch_single_chunk(
+                ffmpeg,
+                fps,
+                sub_clips,
+                sub_segs,
+                sub_sched,
+                c_out,
+                work_dir,
+                cancel_event,
+            )
+            if not ok:
+                return False, err, []
+            chunk_files.append(c_out)
+            chunk_rel_schedules.append(rel_sched)
+            chunk_dur = rel_sched[-1][0] + rel_sched[-1][1]
+            seam_clip = TimelineClip.from_dict(sub_clips[-1].to_dict())
+            chunk_virtual_clips.append(
+                TimelineClip(
+                    shot_id=f"chunk_{c_idx}",
+                    index=c_idx + 1,
+                    source_type="video",
+                    duration=round(chunk_dur, 3),
+                    transition=seam_clip.transition if end_i < len(seg_paths) else "cut",
+                    transition_duration=seam_clip.transition_duration if end_i < len(seg_paths) else 0.0,
+                )
+            )
+
+        seam_sched_in = EditTimeline.compute_schedule_for(chunk_virtual_clips)
+        ok, err, seam_actual = self._stitch_single_chunk(
+            ffmpeg,
+            fps,
+            chunk_virtual_clips,
+            chunk_files,
+            seam_sched_in,
+            stitched_out,
+            work_dir,
+            cancel_event,
+        )
+        if not ok:
+            return False, err, []
+
+        merged_sched: list[tuple[float, float, float]] = []
+        for c_idx, rel_sched in enumerate(chunk_rel_schedules):
+            chunk_offset = seam_actual[c_idx][0]
+            chunk_seam_trans = seam_actual[c_idx][2]
+            for r_idx, (r_start, r_dur, r_trans) in enumerate(rel_sched):
+                eff_trans = chunk_seam_trans if r_idx == len(rel_sched) - 1 else r_trans
+                merged_sched.append((round(chunk_offset + r_start, 3), r_dur, eff_trans))
+        return True, "", merged_sched
 
     def _master_final(
         self,
@@ -1038,6 +1493,7 @@ class AutoEditService:
         work_dir: Path,
         has_ass: bool,
         has_bgm: bool,
+        has_lut: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bool, str]:
         total_dur = max(1.0, _probe_video_duration(str(stitched_path), self.config) or EditTimeline.compute_schedule_for(clips)[-1][0] + clips[-1].duration)
@@ -1046,8 +1502,28 @@ class AutoEditService:
             cmd.extend(["-stream_loop", "-1", "-i", str(Path(timeline.bgm_path).resolve())])
 
         fc_parts: list[str] = []
+        cur_v = "[0:v]"
+        reencode_video = bool(has_ass or has_lut)
+
+        if has_lut:
+            staged_lut = stage_ascii_file(Path(timeline.lut_path), work_dir, "grade_lut")
+            lut_intensity = max(0.0, min(1.0, float(getattr(timeline, "lut_intensity", 0.85))))
+            if lut_intensity >= 0.99:
+                fc_parts.append(f"{cur_v}lut3d=file='{staged_lut.name}',format=yuv420p[vlut]")
+                cur_v = "[vlut]"
+            elif lut_intensity > 0.01:
+                fc_parts.append(f"{cur_v}split[v_orig][v_grade_in]")
+                fc_parts.append(f"[v_grade_in]lut3d=file='{staged_lut.name}',format=yuv420p[v_graded]")
+                fc_parts.append(
+                    f"[v_orig][v_graded]blend=all_expr='A*(1-{lut_intensity:.2f})+B*{lut_intensity:.2f}',format=yuv420p[vlut]"
+                )
+                cur_v = "[vlut]"
+
         if has_ass:
-            fc_parts.append("[0:v]ass=subtitles.ass[vout]")
+            fc_parts.append(f"{cur_v}ass=subtitles.ass[vout]")
+            v_map = "[vout]"
+        elif reencode_video:
+            fc_parts.append(f"{cur_v}null[vout]")
             v_map = "[vout]"
         else:
             v_map = "0:v"
@@ -1078,7 +1554,7 @@ class AutoEditService:
             cmd.extend(["-filter_complex", ";".join(fc_parts)])
 
         cmd.extend(["-map", v_map, "-map", a_map])
-        if has_ass:
+        if reencode_video:
             cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p"])
         else:
             cmd.extend(["-c:v", "copy"])
@@ -1095,5 +1571,5 @@ class AutoEditService:
             return False, "Đã hủy quá trình dựng phim."
         if rc != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
             err = err_txt.strip()[-600:] or "Không rõ lỗi"
-            return False, f"Lỗi xuất file hoàn chỉnh (phụ đề / nhạc nền):\n{err}"
+            return False, f"Lỗi xuất file hoàn chỉnh (phụ đề / LUT / nhạc nền):\n{err}"
         return True, ""

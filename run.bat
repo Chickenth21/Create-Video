@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/2] Dang tao moi truong Python ao (.venv)...
+    echo [1/2] Dang tao moi truong Python ao .venv...
     python -m venv ".venv"
     if errorlevel 1 (
         echo Khong tim thay Python. Vui long cai Python 3.11+ va thu lai.

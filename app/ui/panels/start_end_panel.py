@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig, get_effective_api_key
+from app.config import AppConfig, validate_engine_credentials
 from app.models import VideoMode, VideoTask
 from app.ui.widgets.image_drop_box import ImageDropBox
 from app.ui.widgets.video_options_bar import VideoOptionsBar
@@ -134,6 +135,13 @@ class StartEndPanel(QWidget):
         action_row.addWidget(hint)
         action_row.addStretch()
 
+        self.engine_override_combo = QComboBox()
+        self.engine_override_combo.addItem("Engine: Theo Cài đặt", "")
+        self.engine_override_combo.addItem("🎬 ComfyUI Wan (0đ)", "comfyui_wan")
+        self.engine_override_combo.addItem("⚡ fal.ai Kling Start-End", "fal_kling")
+        self.engine_override_combo.addItem("✨ Gemini / Veo", "veo")
+        action_row.addWidget(self.engine_override_combo)
+
         self.add_queue_btn = QPushButton("➕ Thêm vào hàng đợi")
         self.add_queue_btn.setProperty("variant", "primary")
         self.add_queue_btn.setCursor(Qt.PointingHandCursor)
@@ -232,13 +240,20 @@ class StartEndPanel(QWidget):
             pairs = updated_pairs
 
         opts = self.options_bar.get_values()
+        override_engine = str(self.engine_override_combo.currentData() or "").strip()
+        chosen_engine = override_engine or self.config.engine
+        chosen_model = self.config.model
+        if chosen_engine == "comfyui_wan":
+            chosen_model = self.config.comfyui_wan_model
+        elif chosen_engine.startswith("fal"):
+            chosen_model = self.config.fal_start_end_model
         tasks = [
             VideoTask(
                 mode=VideoMode.START_END_FRAME,
                 prompt=p,
                 negative_prompt=opts["negative_prompt"],
-                engine=self.config.engine,
-                model=self.config.model,
+                engine=chosen_engine,
+                model=chosen_model,
                 aspect_ratio=opts["aspect_ratio"],
                 duration_seconds=opts["duration_seconds"],
                 resolution=opts["resolution"],
@@ -247,7 +262,8 @@ class StartEndPanel(QWidget):
             )
             for s, e, p in pairs
         ]
-        can_accept = (not auto_start) or bool(get_effective_api_key(self.config))
+        creds_ok, _ = validate_engine_credentials(self.config, chosen_engine)
+        can_accept = (not auto_start) or creds_ok
         self.enqueue_requested.emit(tasks, auto_start)
         if used_staged and can_accept:
             self._staged_pairs.clear()

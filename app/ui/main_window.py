@@ -23,7 +23,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig, get_effective_api_key, load_config
+from app.config import (
+    AppConfig,
+    get_effective_api_key,
+    load_config,
+    validate_engine_credentials,
+)
 from app.models import TaskStatus
 from app.services.task_queue import TaskQueueManager
 from app.ui.panels._desktop_utils import open_path_safely
@@ -336,14 +341,22 @@ class MainWindow(QMainWindow):
             self._switch_page(idx)
 
     def _on_enqueue_requested(self, tasks: list, auto_start: bool) -> None:
-        if auto_start and not get_effective_api_key(self.config):
-            QMessageBox.warning(
-                self,
-                "Chưa có Gemini API Key",
-                "Vui lòng nhập Gemini API Key trong tab ⚙ Cài đặt trước khi chạy tạo video.",
-            )
-            self._switch_to_widget(self.settings_panel)
-            return
+        if auto_start and tasks:
+            seen_engines: set[str] = set()
+            for t in tasks:
+                eng = (getattr(t, "engine", "") or self.config.engine or "interactions").strip()
+                if eng in seen_engines:
+                    continue
+                seen_engines.add(eng)
+                ok, err_msg = validate_engine_credentials(self.config, eng)
+                if not ok:
+                    QMessageBox.warning(
+                        self,
+                        "Thiếu cấu hình Engine Video",
+                        f"{err_msg}\n\nVui lòng kiểm tra tab ⚙ Cài đặt trước khi chạy.",
+                    )
+                    self._switch_to_widget(self.settings_panel)
+                    return
 
         self.queue_manager.add_tasks(tasks, auto_start=auto_start)
         self._switch_page(self._results_tab_index)
@@ -383,7 +396,15 @@ class MainWindow(QMainWindow):
         self.auto_edit_panel.on_external_project_updated(project_id)
 
     def _refresh_header_badges(self) -> None:
-        engine_label = "Interactions" if self.config.engine == "interactions" else "Veo"
+        engine_names = {
+            "interactions": "Gemini Interactions",
+            "veo": "Veo",
+            "comfyui_wan": "ComfyUI Wan 2.1/2.2",
+            "fal_kling": "fal.ai Kling",
+            "fal_wan": "fal.ai Wan",
+            "fal": "fal.ai Video",
+        }
+        engine_label = engine_names.get(self.config.engine, self.config.engine or "Interactions")
         img_labels = {
             "pollinations_free": f"Pollinations Free ({self.config.pollinations_model})",
             "comfyui_free": f"ComfyUI Local ({self.config.comfyui_checkpoint or 'Auto'})",
@@ -398,12 +419,12 @@ class MainWindow(QMainWindow):
             f"Image Provider: {img_label}"
         )
 
-        has_key = bool(get_effective_api_key(self.config))
-        if has_key:
-            self.api_badge.setText("✅ API Key: Sẵn sàng")
+        ok, _err = validate_engine_credentials(self.config, self.config.engine)
+        if ok:
+            self.api_badge.setText(f"✅ {engine_label}: Sẵn sàng")
             self.api_badge.setObjectName("StatusBadgeOk")
         else:
-            self.api_badge.setText("⚠️ Chưa nhập API Key")
+            self.api_badge.setText(f"⚠️ Chưa cấu hình {engine_label}")
             self.api_badge.setObjectName("StatusBadgeWarn")
         self.api_badge.style().unpolish(self.api_badge)
         self.api_badge.style().polish(self.api_badge)

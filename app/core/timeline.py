@@ -35,6 +35,7 @@ class SubtitleCue:
     end: float
     text: str
     speaker: str = ""
+    words: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -43,11 +44,22 @@ class SubtitleCue:
     def from_dict(cls, data: dict[str, Any]) -> SubtitleCue:
         start = max(0.0, safe_float(data.get("start"), 0.0))
         end = max(start + 0.1, safe_float(data.get("end"), start + 1.0))
+        raw_words = data.get("words") or []
+        words = [
+            {
+                "text": str(w.get("text") or "").strip(),
+                "start": max(0.0, safe_float(w.get("start"), start)),
+                "end": max(0.0, safe_float(w.get("end"), end)),
+            }
+            for w in raw_words
+            if isinstance(w, dict) and str(w.get("text") or "").strip()
+        ]
         return cls(
             start=round(start, 3),
             end=round(end, 3),
             text=str(data.get("text") or "").strip(),
             speaker=str(data.get("speaker") or "").strip(),
+            words=words,
         )
 
 
@@ -73,6 +85,15 @@ class TimelineClip:
     emotion: str = ""
     hud_text: str = ""
     subtitle_cues: list[SubtitleCue] = field(default_factory=list)
+    sfx_path: str = ""
+    sfx_volume: float = 0.65
+    sfx_offset: float = 0.0
+    vfx_overlay_path: str = ""
+    vfx_blend_mode: str = "screen"  # "screen" | "lighten" | "overlay"
+    vfx_opacity: float = 0.70
+    intro_card_name: str = ""
+    intro_card_title: str = ""
+    using_lipsync: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -129,6 +150,20 @@ class TimelineClip:
             emotion=str(data.get("emotion") or ""),
             hud_text=str(data.get("hud_text") or ""),
             subtitle_cues=cues,
+            sfx_path=str(data.get("sfx_path") or ""),
+            sfx_volume=max(0.0, min(1.5, safe_float(data.get("sfx_volume"), 0.65))),
+            sfx_offset=max(0.0, safe_float(data.get("sfx_offset"), 0.0)),
+            vfx_overlay_path=str(data.get("vfx_overlay_path") or ""),
+            vfx_blend_mode=(
+                str(data.get("vfx_blend_mode") or "screen").strip().lower()
+                if str(data.get("vfx_blend_mode") or "screen").strip().lower()
+                in ("screen", "lighten", "overlay")
+                else "screen"
+            ),
+            vfx_opacity=max(0.0, min(1.0, safe_float(data.get("vfx_opacity"), 0.70))),
+            intro_card_name=str(data.get("intro_card_name") or ""),
+            intro_card_title=str(data.get("intro_card_title") or ""),
+            using_lipsync=bool(data.get("using_lipsync", False)),
         )
 
 
@@ -152,6 +187,14 @@ class EditTimeline:
     burn_subtitles: bool = True
     burn_hud: bool = True
     subtitle_font_size: int = 42
+    lut_path: str = ""
+    lut_intensity: float = 0.85
+    upscale_mode: str = "none"  # "none" | "ffmpeg_hq" | "comfyui_rife"
+    subtitle_style: str = "cinema_glow"  # "classic" | "cinema_glow" | "karaoke_word"
+    safe_zone_profile: str = "vertical_social_9x16"  # "none" | "vertical_social_9x16"
+    outro_enabled: bool = False
+    outro_text: str = "Còn tiếp..."
+    outro_duration: float = 2.0
     clips: list[TimelineClip] = field(default_factory=list)
 
     def playable_clips(self) -> list[TimelineClip]:
@@ -239,6 +282,28 @@ class EditTimeline:
             burn_subtitles=bool(data.get("burn_subtitles", True)),
             burn_hud=bool(data.get("burn_hud", True)),
             subtitle_font_size=max(20, min(90, safe_int(data.get("subtitle_font_size"), 42))),
+            lut_path=str(data.get("lut_path") or ""),
+            lut_intensity=max(0.0, min(1.0, safe_float(data.get("lut_intensity"), 0.85))),
+            upscale_mode=(
+                str(data.get("upscale_mode") or "none").strip().lower()
+                if str(data.get("upscale_mode") or "none").strip().lower()
+                in ("none", "ffmpeg_hq", "comfyui_rife")
+                else "none"
+            ),
+            subtitle_style=(
+                str(data.get("subtitle_style") or "cinema_glow").strip().lower()
+                if str(data.get("subtitle_style") or "cinema_glow").strip().lower()
+                in ("classic", "cinema_glow", "karaoke_word")
+                else "cinema_glow"
+            ),
+            safe_zone_profile=(
+                str(data.get("safe_zone_profile") or ("vertical_social_9x16" if aspect == "9:16" else "none"))
+                .strip()
+                .lower()
+            ),
+            outro_enabled=bool(data.get("outro_enabled", False)),
+            outro_text=str(data.get("outro_text") or "Còn tiếp..."),
+            outro_duration=max(0.5, min(6.0, safe_float(data.get("outro_duration"), 2.0))),
             clips=clips,
         )
 
@@ -267,14 +332,24 @@ def build_timeline_from_project(
     clips: list[TimelineClip] = []
 
     for idx, shot in enumerate(project.shots):
+        has_lipsync = bool(
+            getattr(shot, "lipsync_enabled", True)
+            and getattr(shot, "lipsync_video_path", "")
+            and Path(shot.lipsync_video_path).is_file()
+        )
         has_video = bool(shot.video_path and Path(shot.video_path).is_file())
         has_kf = bool(shot.keyframe_path and Path(shot.keyframe_path).is_file())
+        using_lipsync = False
 
         if clean_mode == "animatic":
             source_type = "keyframe"
             media_path = shot.keyframe_path if has_kf else ""
         else:
-            if has_video:
+            if has_lipsync:
+                source_type = "video"
+                media_path = shot.lipsync_video_path
+                using_lipsync = True
+            elif has_video:
                 source_type = "video"
                 media_path = shot.video_path
             else:
@@ -308,6 +383,7 @@ def build_timeline_from_project(
                         end=round(seg_end, 3),
                         text=txt,
                         speaker=shot.speaker,
+                        words=list(seg.get("words") or []) if isinstance(seg.get("words"), list) else [],
                     )
                 )
         elif shot.dialogue.strip():
@@ -339,14 +415,18 @@ def build_timeline_from_project(
                 emotion=shot.emotion,
                 hud_text=shot.hud_text,
                 subtitle_cues=cues,
+                intro_card_name=getattr(shot, "intro_card_name", ""),
+                intro_card_title=getattr(shot, "intro_card_title", ""),
+                using_lipsync=using_lipsync,
             )
         )
 
+    eff_aspect = project.aspect_ratio or "16:9"
     return EditTimeline(
         project_id=project.id,
         project_title=project.title,
         mode=clean_mode,
-        aspect_ratio=project.aspect_ratio or "16:9",
+        aspect_ratio=eff_aspect,
         width=width,
         height=height,
         fps=fps if fps in _SUPPORTED_FPS else 24,
@@ -357,5 +437,6 @@ def build_timeline_from_project(
         pad_seconds=pad_seconds,
         burn_subtitles=burn_subtitles,
         burn_hud=burn_hud,
+        safe_zone_profile="vertical_social_9x16" if eff_aspect == "9:16" else "none",
         clips=clips,
     )

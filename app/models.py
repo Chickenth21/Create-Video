@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 from app.config import (
     CHARACTERS_FILE,
@@ -179,6 +181,28 @@ class VideoTask:
 
 
 @dataclass
+class CharacterVariant:
+    """Alternate outfit, state, or age variant for an existing character."""
+
+    label: str = ""
+    description: str = ""
+    ref_images: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize variant to a JSON-compatible dict."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CharacterVariant:
+        """Deserialize variant from a dict."""
+        return cls(
+            label=str(data.get("label", "")),
+            description=str(data.get("description", "")),
+            ref_images=[str(p) for p in (data.get("ref_images") or []) if str(p).strip()],
+        )
+
+
+@dataclass
 class CharacterProfile:
     """Saved character profile for Character Sync and Storyboard generation."""
 
@@ -190,14 +214,45 @@ class CharacterProfile:
     style_preset: str = "donghua_3d"
     voice_id: str = "vi-VN-NamMinhNeural"
     voice_rate: str = "+0%"
+    face_anchor_paths: list[str] = field(default_factory=list)
+    face_features: str = ""
+    variants: dict[str, CharacterVariant] = field(default_factory=dict)
+    ref_audio_path: str = ""
+    ref_audio_text: str = ""
+
+    def effective_face_anchors(self) -> list[str]:
+        """Return valid face anchor paths, falling back to first sheet angle if absent."""
+        anchors = [str(p) for p in self.face_anchor_paths if str(p).strip() and Path(str(p)).is_file()]
+        if anchors:
+            return anchors
+        fallback = [str(p) for p in self.image_paths if str(p).strip() and Path(str(p)).is_file()]
+        return fallback[:1]
+
+    def get_variant(self, variant_key: str) -> Optional[CharacterVariant]:
+        """Return named outfit/state variant (case-insensitive match by key or label)."""
+        key = (variant_key or "").strip().casefold()
+        if not key:
+            return None
+        for k, var in self.variants.items():
+            if k.strip().casefold() == key or var.label.strip().casefold() == key:
+                return var
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize profile to a JSON-compatible dict."""
-        return asdict(self)
+        data = asdict(self)
+        data["variants"] = {k: v.to_dict() for k, v in self.variants.items()}
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CharacterProfile:
         """Deserialize profile from a dict."""
+        raw_variants = data.get("variants") or {}
+        variants: dict[str, CharacterVariant] = {}
+        if isinstance(raw_variants, dict):
+            for k, v in raw_variants.items():
+                if isinstance(v, dict) and str(k).strip():
+                    variants[str(k).strip()] = CharacterVariant.from_dict(v)
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:8]),
             name=str(data.get("name", "Nhân vật")),
@@ -207,6 +262,13 @@ class CharacterProfile:
             style_preset=str(data.get("style_preset") or "donghua_3d"),
             voice_id=str(data.get("voice_id") or "vi-VN-NamMinhNeural"),
             voice_rate=str(data.get("voice_rate") or "+0%"),
+            face_anchor_paths=[
+                str(p) for p in (data.get("face_anchor_paths") or []) if str(p).strip()
+            ],
+            face_features=str(data.get("face_features", "")),
+            variants=variants,
+            ref_audio_path=str(data.get("ref_audio_path", "")),
+            ref_audio_text=str(data.get("ref_audio_text", "")),
         )
 
 
@@ -263,6 +325,34 @@ class StoryboardShot:
     subtitle_segments: list[dict[str, Any]] = field(default_factory=list)
     video_task_id: str = ""
     status: str = "draft"  # draft | keyframe_ready | video_queued | video_done | error
+    character_variants: dict[str, str] = field(default_factory=dict)
+    lipsync_video_path: str = ""
+    lipsync_enabled: bool = True
+    lipsync_audio_sig: str = ""
+    intro_card_name: str = ""
+    intro_card_title: str = ""
+
+    def compute_audio_sig(self) -> str:
+        """Compute deterministic hash of source video and audio files for stale-lipsync check."""
+        parts: list[str] = [str(bool(self.lipsync_enabled)), self.video_path, self.audio_path]
+        for path_str in (self.video_path, self.audio_path):
+            if path_str and Path(path_str).is_file():
+                try:
+                    st = Path(path_str).stat()
+                    parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    parts.append("stat_err")
+            else:
+                parts.append("missing")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    def is_lipsync_stale(self) -> bool:
+        """Return True if lip-sync file is missing or source video/audio changed after synthesis."""
+        if not self.lipsync_video_path or not Path(self.lipsync_video_path).is_file():
+            return True
+        if not self.lipsync_audio_sig:
+            return True
+        return self.lipsync_audio_sig != self.compute_audio_sig()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize shot to a JSON-compatible dict."""
@@ -274,6 +364,12 @@ class StoryboardShot:
         raw_subs = data.get("subtitle_segments") or []
         sub_segs = [dict(item) for item in raw_subs if isinstance(item, dict)]
         audio_dur = max(0.0, safe_float(data.get("audio_duration"), 0.0))
+        raw_char_vars = data.get("character_variants") or {}
+        char_variants = (
+            {str(k): str(v) for k, v in raw_char_vars.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_char_vars, dict)
+            else {}
+        )
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:8]),
             index=max(1, safe_int(data.get("index"), 1)),
@@ -296,6 +392,12 @@ class StoryboardShot:
             subtitle_segments=sub_segs,
             video_task_id=str(data.get("video_task_id", "")),
             status=str(data.get("status") or "draft"),
+            character_variants=char_variants,
+            lipsync_video_path=str(data.get("lipsync_video_path", "")),
+            lipsync_enabled=bool(data.get("lipsync_enabled", True)),
+            lipsync_audio_sig=str(data.get("lipsync_audio_sig", "")),
+            intro_card_name=str(data.get("intro_card_name", "")),
+            intro_card_title=str(data.get("intro_card_title", "")),
         )
 
 
@@ -318,6 +420,7 @@ class DramaProject:
     last_animatic_path: str = ""
     last_export_path: str = ""
     last_capcut_draft_path: str = ""
+    last_compilation_path: str = ""
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -361,6 +464,7 @@ class DramaProject:
             last_animatic_path=str(data.get("last_animatic_path", "")),
             last_export_path=str(data.get("last_export_path", "")),
             last_capcut_draft_path=str(data.get("last_capcut_draft_path", "")),
+            last_compilation_path=str(data.get("last_compilation_path", "")),
             created_at=str(data.get("created_at") or now_iso()),
             updated_at=str(data.get("updated_at") or now_iso()),
         )

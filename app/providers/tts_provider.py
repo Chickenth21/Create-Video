@@ -15,10 +15,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import requests
 from google import genai
 from google.genai import types
 
-from app.config import AppConfig, get_effective_api_key, resolve_ffprobe_path
+from app.config import (
+    AppConfig,
+    get_effective_api_key,
+    get_effective_elevenlabs_api_key,
+    resolve_ffprobe_path,
+)
 from app.models import CharacterProfile, StoryboardShot
 
 logger = logging.getLogger(__name__)
@@ -175,45 +181,54 @@ def _group_word_boundaries(
     boundaries: list[tuple[float, float, str]],
     max_chars: int = 42,
 ) -> list[dict[str, Any]]:
-    """Group Edge-TTS word/sentence boundary timings into concise subtitle cues."""
+    """Group Edge-TTS word/sentence boundary timings into cues with word-level Karaoke timings."""
     if not boundaries:
         return []
     cues: list[dict[str, Any]] = []
-    cur_words: list[str] = []
+    cur_words: list[tuple[float, float, str]] = []
     cur_start = boundaries[0][0]
     cur_end = boundaries[0][1]
+
+    def flush() -> None:
+        if not cur_words:
+            return
+        txt = " ".join(w[2] for w in cur_words)
+        cue_end = round(max(cur_end, cur_start + 0.2), 3)
+        rel_words = [
+            {
+                "text": w_txt,
+                "start": round(max(0.0, w_s - cur_start), 3),
+                "end": round(max(0.05, w_e - cur_start), 3),
+            }
+            for w_s, w_e, w_txt in cur_words
+        ]
+        cues.append(
+            {
+                "start": round(cur_start, 3),
+                "end": cue_end,
+                "text": txt,
+                "words": rel_words,
+            }
+        )
 
     for start_s, end_s, word in boundaries:
         token = word.strip()
         if not token:
             continue
-        candidate = " ".join(cur_words + [token])
-        ends_sentence = cur_words and cur_words[-1][-1:] in ".!?;…"
+        candidate = " ".join([w[2] for w in cur_words] + [token])
+        ends_sentence = cur_words and cur_words[-1][2][-1:] in ".!?;…"
         if cur_words and (len(candidate) > max_chars or ends_sentence):
-            cues.append(
-                {
-                    "start": round(cur_start, 3),
-                    "end": round(max(cur_end, cur_start + 0.2), 3),
-                    "text": " ".join(cur_words),
-                }
-            )
-            cur_words = [token]
+            flush()
+            cur_words = [(start_s, end_s, token)]
             cur_start = start_s
             cur_end = end_s
         else:
             if not cur_words:
                 cur_start = start_s
-            cur_words.append(token)
+            cur_words.append((start_s, end_s, token))
             cur_end = max(cur_end, end_s)
 
-    if cur_words:
-        cues.append(
-            {
-                "start": round(cur_start, 3),
-                "end": round(max(cur_end, cur_start + 0.2), 3),
-                "text": " ".join(cur_words),
-            }
-        )
+    flush()
     return cues
 
 
@@ -232,8 +247,10 @@ class TTSProvider:
         voice_rate: str = "+0%",
         emotion: str = "",
         cancel_event: Optional[threading.Event] = None,
+        ref_audio_path: str = "",
+        ref_audio_text: str = "",
     ) -> TTSResult:
-        """Generate speech audio for `text` using Edge-TTS or Gemini TTS."""
+        """Generate speech audio via Edge-TTS, Gemini TTS, ElevenLabs, or Local F5-TTS/VietTTS."""
         cleaned = (text or "").strip()
         if not cleaned:
             raise ValueError("Lời thoại trống, không thể tạo giọng đọc.")
@@ -246,6 +263,20 @@ class TTSProvider:
                 raise RuntimeError("Đã hủy tạo giọng đọc.")
             voice_name = chosen_voice.split(":", 1)[1].strip() or "Charon"
             return self._synthesize_gemini(cleaned, output_dir, stem, voice_name, emotion)
+
+        if chosen_voice.startswith("elevenlabs:"):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tạo giọng đọc.")
+            el_voice = chosen_voice.split(":", 1)[1].strip() or "21m00Tcm4TlvDq8ikWAM"
+            return self._synthesize_elevenlabs(cleaned, output_dir, stem, el_voice, emotion)
+
+        if chosen_voice.startswith("local_tts:"):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tạo giọng đọc.")
+            preset = chosen_voice.split(":", 1)[1].strip() or "clone"
+            return self._synthesize_local_tts(
+                cleaned, output_dir, stem, preset, ref_audio_path=ref_audio_path, ref_audio_text=ref_audio_text
+            )
 
         return self._synthesize_edge(
             cleaned, output_dir, stem, chosen_voice, voice_rate or "+0%", cancel_event=cancel_event
@@ -469,3 +500,123 @@ class TTSProvider:
             duration_seconds=duration,
             segments=cues,
         )
+
+    def _synthesize_elevenlabs(
+        self,
+        text: str,
+        output_dir: Path,
+        stem: str,
+        el_voice_id: str,
+        emotion: str = "",
+    ) -> TTSResult:
+        api_key = get_effective_elevenlabs_api_key(self.config)
+        if not api_key:
+            raise ValueError(
+                "Chưa có ElevenLabs API Key trong Cài đặt (hoặc biến ELEVENLABS_API_KEY)."
+            )
+        model_id = (getattr(self.config, "elevenlabs_model_id", "") or "eleven_multilingual_v2").strip()
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{el_voice_id}"
+        stability = 0.42 if emotion.strip() else 0.52
+        resp = requests.post(
+            url,
+            headers={
+                "xi-api-key": api_key,
+                "Content-Type": "application/json",
+                "Accept": "audio/mpeg",
+            },
+            json={
+                "text": text,
+                "model_id": model_id,
+                "voice_settings": {
+                    "stability": stability,
+                    "similarity_boost": 0.78,
+                    "style": 0.25,
+                },
+            },
+            timeout=60,
+        )
+        if resp.status_code != 200 or not resp.content:
+            raise RuntimeError(
+                f"ElevenLabs TTS thất bại (HTTP {resp.status_code}): {resp.text[:250]}"
+            )
+        out_mp3 = output_dir / f"{stem}.mp3"
+        stale_wav = output_dir / f"{stem}.wav"
+        if stale_wav.is_file():
+            try:
+                stale_wav.unlink()
+            except OSError:
+                pass
+        out_mp3.write_bytes(resp.content)
+        duration = probe_audio_duration(out_mp3, self.config)
+        if duration <= 0.0:
+            duration = round(max(1.5, len(text) / 12.0), 2)
+        cues = split_text_to_timed_segments(text, duration)
+        return TTSResult(audio_path=str(out_mp3), duration_seconds=duration, segments=cues)
+
+    def _synthesize_local_tts(
+        self,
+        text: str,
+        output_dir: Path,
+        stem: str,
+        preset: str = "clone",
+        ref_audio_path: str = "",
+        ref_audio_text: str = "",
+    ) -> TTSResult:
+        base_url = (getattr(self.config, "local_tts_url", "") or "").strip().rstrip("/")
+        if not base_url:
+            raise ValueError(
+                "Chưa cấu hình Local F5-TTS / VietTTS URL trong tab Cài đặt (vd: http://127.0.0.1:8000)."
+            )
+        endpoint = base_url if base_url.endswith("/tts") else f"{base_url}/tts"
+        mode = (getattr(self.config, "local_tts_mode", "f5_fastapi") or "f5_fastapi").strip().lower()
+        ref_file = Path(ref_audio_path) if ref_audio_path and Path(ref_audio_path).is_file() else None
+
+        try:
+            if mode == "f5_fastapi" and ref_file is not None:
+                with ref_file.open("rb") as rf:
+                    resp = requests.post(
+                        endpoint,
+                        data={
+                            "text": text,
+                            "preset": preset,
+                            "ref_text": (ref_audio_text or "").strip(),
+                        },
+                        files={"ref_audio": (ref_file.name, rf, "audio/wav")},
+                        timeout=90,
+                    )
+            else:
+                resp = requests.post(
+                    endpoint,
+                    json={
+                        "text": text,
+                        "preset": preset,
+                        "ref_audio_path": str(ref_file) if ref_file else "",
+                        "ref_text": (ref_audio_text or "").strip(),
+                    },
+                    timeout=90,
+                )
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                f"Không kết nối được tới Local TTS server ({endpoint}). "
+                f"Hãy kiểm tra F5-TTS / VietTTS đã khởi chạy chưa.\nChi tiết: {exc}"
+            ) from exc
+
+        if resp.status_code != 200 or not resp.content:
+            raise RuntimeError(
+                f"Local TTS server trả về HTTP {resp.status_code}: {resp.text[:250]}"
+            )
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        is_mp3 = "mpeg" in ctype or "mp3" in ctype
+        out_path = output_dir / f"{stem}{'.mp3' if is_mp3 else '.wav'}"
+        other_path = output_dir / f"{stem}{'.wav' if is_mp3 else '.mp3'}"
+        if other_path.is_file():
+            try:
+                other_path.unlink()
+            except OSError:
+                pass
+        out_path.write_bytes(resp.content)
+        duration = probe_audio_duration(out_path, self.config)
+        if duration <= 0.0:
+            duration = round(max(1.5, len(text) / 12.0), 2)
+        cues = split_text_to_timed_segments(text, duration)
+        return TTSResult(audio_path=str(out_path), duration_seconds=duration, segments=cues)

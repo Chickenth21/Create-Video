@@ -8,6 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -62,6 +63,14 @@ class ImageToVideoPanel(QWidget):
         hint.setObjectName("MutedLabel")
         action_row.addWidget(hint)
         action_row.addStretch()
+
+        self.engine_override_combo = QComboBox()
+        self.engine_override_combo.addItem("Engine: Theo Cài đặt", "")
+        self.engine_override_combo.addItem("🎬 ComfyUI Wan (0đ)", "comfyui_wan")
+        self.engine_override_combo.addItem("⚡ fal.ai Kling", "fal_kling")
+        self.engine_override_combo.addItem("⚡ fal.ai Wan", "fal_wan")
+        self.engine_override_combo.addItem("✨ Gemini / Veo", "interactions")
+        action_row.addWidget(self.engine_override_combo)
 
         self.add_queue_btn = QPushButton("➕ Thêm vào hàng đợi")
         self.add_queue_btn.setProperty("variant", "primary")
@@ -242,6 +251,15 @@ class ImageToVideoPanel(QWidget):
 
     def _submit(self, auto_start: bool) -> None:
         opts = self.options_bar.get_values()
+        override_engine = str(self.engine_override_combo.currentData() or "").strip()
+        chosen_engine = override_engine or self.config.engine
+        chosen_model = self.config.model
+        if chosen_engine == "comfyui_wan":
+            chosen_model = self.config.comfyui_wan_model
+        elif chosen_engine == "fal_kling":
+            chosen_model = self.config.fal_video_model
+        elif chosen_engine == "fal_wan":
+            chosen_model = "fal-ai/wan-i2v"
         tasks: list[VideoTask] = []
 
         if self.mode_tabs.currentIndex() == 0:
@@ -257,8 +275,8 @@ class ImageToVideoPanel(QWidget):
                     mode=VideoMode.IMAGE_TO_VIDEO,
                     prompt=prompt,
                     negative_prompt=opts["negative_prompt"],
-                    engine=self.config.engine,
-                    model=self.config.model,
+                    engine=chosen_engine,
+                    model=chosen_model,
                     aspect_ratio=opts["aspect_ratio"],
                     duration_seconds=opts["duration_seconds"],
                     resolution=opts["resolution"],
@@ -280,8 +298,8 @@ class ImageToVideoPanel(QWidget):
                             mode=VideoMode.IMAGE_TO_VIDEO,
                             prompt=prompt,
                             negative_prompt=opts["negative_prompt"],
-                            engine=self.config.engine,
-                            model=self.config.model,
+                            engine=chosen_engine,
+                            model=chosen_model,
                             aspect_ratio=opts["aspect_ratio"],
                             duration_seconds=opts["duration_seconds"],
                             resolution=opts["resolution"],

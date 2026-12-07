@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import random
 import threading
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import AppConfig, get_effective_api_key
+from app.config import AppConfig, get_effective_api_key, validate_engine_credentials
 from app.core.project_store import (
     delete_project,
     get_project_keyframes_dir,
@@ -80,6 +81,55 @@ SAMPLE_PREMISE = (
 )
 
 
+class _ScriptSplitWorker(QThread):
+    """Runs GeminiScriptProvider.generate_storyboard with live act progress & cancellation."""
+
+    progress_changed = Signal(str)
+    finished_ok = Signal(dict)
+    finished_err = Signal(str)
+
+    def __init__(
+        self,
+        config: AppConfig,
+        premise: str,
+        style_preset_id: str,
+        num_shots: int,
+        aspect_ratio: str,
+        existing_characters: list[CharacterProfile],
+        existing_locations: list[LocationProfile],
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._premise = premise
+        self._style_preset_id = style_preset_id
+        self._num_shots = num_shots
+        self._aspect_ratio = aspect_ratio
+        self._existing_chars = existing_characters
+        self._existing_locs = existing_locations
+        self.cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            provider = GeminiScriptProvider(self._config)
+            data = provider.generate_storyboard(
+                premise=self._premise,
+                style_preset_id=self._style_preset_id,
+                num_shots=self._num_shots,
+                aspect_ratio=self._aspect_ratio,
+                existing_characters=self._existing_chars,
+                existing_locations=self._existing_locs,
+                on_progress=self.progress_changed.emit,
+                cancel_event=self.cancel_event,
+            )
+            self.finished_ok.emit(data)
+        except Exception as exc:
+            self.finished_err.emit(str(exc) or exc.__class__.__name__)
+
+
 class _BatchKeyframeWorker(QThread):
     """Sequentially generates storyboard keyframe PNGs for selected shots."""
 
@@ -115,11 +165,35 @@ class _BatchKeyframeWorker(QThread):
         per_char_refs: list[list[str]] = []
         extra_descs: list[str] = []
         wanted = {c.strip().lower() for c in shot.characters if c.strip()}
+        shot_vars = {k.strip().lower(): v.strip() for k, v in (shot.character_variants or {}).items()}
         for prof in self._profiles:
-            if prof.name.strip().lower() in wanted:
+            pname_low = prof.name.strip().lower()
+            if pname_low in wanted:
+                details: list[str] = []
+                if prof.face_features.strip():
+                    details.append(f"Immutable face: {prof.face_features.strip()}")
                 if prof.description.strip():
-                    extra_descs.append(f"{prof.name}: {prof.description.strip()}")
-                imgs = [p for p in prof.image_paths if p and Path(p).is_file()]
+                    details.append(prof.description.strip())
+
+                var_key = shot_vars.get(pname_low, "")
+                variant = prof.get_variant(var_key) if var_key else None
+                if variant and variant.description.strip():
+                    details.append(f"Variant ({var_key}): {variant.description.strip()}")
+
+                if details:
+                    extra_descs.append(f"{prof.name}: {', '.join(details)}")
+
+                imgs: list[str] = []
+                for p in prof.effective_face_anchors():
+                    if p and Path(p).is_file() and p not in imgs:
+                        imgs.append(p)
+                if variant:
+                    for p in variant.ref_images:
+                        if p and Path(p).is_file() and p not in imgs:
+                            imgs.append(p)
+                for p in prof.image_paths:
+                    if p and Path(p).is_file() and p not in imgs:
+                        imgs.append(p)
                 if imgs:
                     per_char_refs.append(imgs)
 
@@ -188,6 +262,8 @@ class _BatchKeyframeWorker(QThread):
                         idx, tot, msg
                     ),
                 }
+                if "style_preset_id" in inspect.signature(provider.generate_image).parameters:
+                    gen_kwargs["style_preset_id"] = self._style_preset_id
                 if self._force_random_seed:
                     gen_kwargs["seed"] = random.randint(1, 2**31 - 1)
                 saved = provider.generate_image(**gen_kwargs)
@@ -298,7 +374,7 @@ class StoryboardPanel(QWidget):
         proj_flow.addWidget(self.aspect_combo)
 
         self.shots_spin = QSpinBox()
-        self.shots_spin.setRange(4, 30)
+        self.shots_spin.setRange(4, 120)
         self.shots_spin.setValue(10)
         self.shots_spin.setSuffix(" cảnh")
         self.shots_spin.setMinimumWidth(98)
@@ -424,6 +500,14 @@ class StoryboardPanel(QWidget):
         self.stop_kf_btn = QPushButton("⏹ Dừng")
         self.stop_kf_btn.setProperty("variant", "danger")
         self.stop_kf_btn.setEnabled(False)
+        self.shot_engine_combo = QComboBox()
+        self.shot_engine_combo.setToolTip("Chọn Engine tạo Video cho Bảng phân cảnh")
+        self.shot_engine_combo.addItem("Engine Video: Theo Cài đặt", "")
+        self.shot_engine_combo.addItem("🎬 ComfyUI Wan 2.1/2.2 (0đ)", "comfyui_wan")
+        self.shot_engine_combo.addItem("⚡ fal.ai Kling v2.1", "fal_kling")
+        self.shot_engine_combo.addItem("⚡ fal.ai Wan 2.1", "fal_wan")
+        self.shot_engine_combo.addItem("✨ Gemini Interactions", "interactions")
+        self.shot_engine_combo.addItem("✨ Veo API", "veo")
         self.render_video_btn = QPushButton("🎥 Render Video (Ảnh → Video)")
         self.render_video_btn.setProperty("variant", "success")
 
@@ -453,6 +537,7 @@ class StoryboardPanel(QWidget):
             btn.setCursor(Qt.PointingHandCursor)
             tools_flow.addWidget(btn)
 
+        tools_flow.addWidget(self.shot_engine_combo)
         self.stats_pill = QLabel("Cảnh: 0 · Có ảnh: 0 · Xong video: 0")
         self.stats_pill.setObjectName("StatsPill")
         tools_flow.addWidget(self.stats_pill)
@@ -559,10 +644,18 @@ class StoryboardPanel(QWidget):
         row_meta.addWidget(self.trans_combo)
         insp.addLayout(row_meta)
 
-        insp.addWidget(QLabel("Nhân vật trong cảnh (cách nhau dấu phẩy):"))
+        chars_lbl = QLabel("Nhân vật trong cảnh (cách nhau dấu phẩy):")
+        chars_lbl.setWordWrap(True)
+        insp.addWidget(chars_lbl)
         self.shot_chars_edit = QLineEdit()
         self.shot_chars_edit.setPlaceholderText("Ví dụ: Tô Minh, Tinh linh Hệ thống")
         insp.addWidget(self.shot_chars_edit)
+
+        self.char_variants_edit = QLineEdit()
+        self.char_variants_edit.setPlaceholderText(
+            "Biến thể nhân vật (vd: Tô Minh=co_trang, Sư tôn=thuong_tich)"
+        )
+        insp.addWidget(self.char_variants_edit)
 
         self.saved_chars_hint = QLabel("")
         self.saved_chars_hint.setObjectName("MutedLabel")
@@ -572,6 +665,8 @@ class StoryboardPanel(QWidget):
         insp.addWidget(QLabel("Bối cảnh (Location Sync):"))
         self.shot_location_combo = QComboBox()
         self.shot_location_combo.setEditable(True)
+        self.shot_location_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.shot_location_combo.setMinimumContentsLength(8)
         self.shot_location_combo.setPlaceholderText("Ví dụ: Sân đấu Học viện Võ đạo")
         insp.addWidget(self.shot_location_combo)
 
@@ -595,10 +690,22 @@ class StoryboardPanel(QWidget):
         self.dialogue_edit.setFixedHeight(56)
         insp.addWidget(self.dialogue_edit)
 
-        insp.addWidget(QLabel("Chữ HUD Hệ thống (tùy chọn — chèn khi Edit):"))
+        hud_lbl = QLabel("Chữ HUD Hệ thống (tùy chọn — chèn khi Edit):")
+        hud_lbl.setWordWrap(True)
+        insp.addWidget(hud_lbl)
         self.hud_edit = QLineEdit()
         self.hud_edit.setPlaceholderText("Ví dụ: HỆ THỐNG: MỞ KHÓA THIÊN PHÚ [CUỒNG LÔI - HẠNG S]")
         insp.addWidget(self.hud_edit)
+
+        intro_card_row = QHBoxLayout()
+        intro_card_row.setSpacing(6)
+        self.intro_card_name_edit = QLineEdit()
+        self.intro_card_name_edit.setPlaceholderText("Thẻ giới thiệu Nhân vật (vd: Diệp Phàm)")
+        self.intro_card_title_edit = QLineEdit()
+        self.intro_card_title_edit.setPlaceholderText("Danh hiệu / Tu vi (vd: Thái Cổ Thánh Thể)")
+        intro_card_row.addWidget(self.intro_card_name_edit, 1)
+        intro_card_row.addWidget(self.intro_card_title_edit, 1)
+        insp.addLayout(intro_card_row)
 
         insp.addWidget(QLabel("Prompt vẽ ảnh Keyframe (Tiếng Anh):"))
         self.img_prompt_edit = QPlainTextEdit()
@@ -619,9 +726,12 @@ class StoryboardPanel(QWidget):
         for field_widget in (
             self.camera_edit,
             self.shot_chars_edit,
+            self.char_variants_edit,
             self.speaker_edit,
             self.emotion_edit,
             self.hud_edit,
+            self.intro_card_name_edit,
+            self.intro_card_title_edit,
         ):
             field_widget.textChanged.connect(self._save_inspector_to_shot)
         self.dur_spin.valueChanged.connect(self._save_inspector_to_shot)
@@ -874,18 +984,19 @@ class StoryboardPanel(QWidget):
         self.ai_split_btn.setText("⏳ AI Đạo diễn đang phân cảnh...")
         self._set_project_controls_enabled(False)
 
-        def run_split() -> dict:
-            provider = GeminiScriptProvider(self.config)
-            return provider.generate_storyboard(
-                premise=premise,
-                style_preset_id=style_id,
-                num_shots=num_shots,
-                aspect_ratio=aspect,
-                existing_characters=existing_chars,
-                existing_locations=existing_locs,
-            )
-
-        self._script_worker = AsyncCallThread(run_split, parent=self)
+        self._script_worker = _ScriptSplitWorker(
+            config=self.config,
+            premise=premise,
+            style_preset_id=style_id,
+            num_shots=num_shots,
+            aspect_ratio=aspect,
+            existing_characters=existing_chars,
+            existing_locations=existing_locs,
+            parent=self,
+        )
+        self._script_worker.progress_changed.connect(
+            lambda msg: self.ai_split_btn.setText(f"⏳ {msg}")
+        )
         self._script_worker.finished_ok.connect(self._on_storyboard_ok)
         self._script_worker.finished_err.connect(self._on_storyboard_err)
         self._script_worker.start()
@@ -1066,13 +1177,17 @@ class StoryboardPanel(QWidget):
 
     def _refresh_shot_table(self) -> None:
         prev_row = self.shot_table.currentRow()
+        self.shot_table.setUpdatesEnabled(False)
         self.shot_table.blockSignals(True)
-        self.shot_table.setRowCount(0)
-        for shot in self._project.shots:
-            row = self.shot_table.rowCount()
-            self.shot_table.insertRow(row)
-            self._populate_shot_row(row, shot)
-        self.shot_table.blockSignals(False)
+        try:
+            self.shot_table.setRowCount(0)
+            for shot in self._project.shots:
+                row = self.shot_table.rowCount()
+                self.shot_table.insertRow(row)
+                self._populate_shot_row(row, shot)
+        finally:
+            self.shot_table.blockSignals(False)
+            self.shot_table.setUpdatesEnabled(True)
         if 0 <= prev_row < self.shot_table.rowCount():
             self.shot_table.selectRow(prev_row)
         self._update_shot_stats()
@@ -1170,11 +1285,14 @@ class StoryboardPanel(QWidget):
         self.dur_spin.setValue(4)
         self.trans_combo.setCurrentIndex(0)
         self.shot_chars_edit.clear()
+        self.char_variants_edit.clear()
         self.shot_location_combo.setCurrentText("")
         self.speaker_edit.clear()
         self.emotion_edit.clear()
         self.dialogue_edit.clear()
         self.hud_edit.clear()
+        self.intro_card_name_edit.clear()
+        self.intro_card_title_edit.clear()
         self.img_prompt_edit.clear()
         self.motion_prompt_edit.clear()
         self._loading_inspector = False
@@ -1187,11 +1305,15 @@ class StoryboardPanel(QWidget):
         t_idx = self.trans_combo.findText(shot.transition)
         self.trans_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
         self.shot_chars_edit.setText(", ".join(shot.characters))
+        var_pairs = [f"{k}={v}" for k, v in (shot.character_variants or {}).items() if k and v]
+        self.char_variants_edit.setText(", ".join(var_pairs))
         self.shot_location_combo.setCurrentText(shot.location)
         self.speaker_edit.setText(shot.speaker)
         self.emotion_edit.setText(shot.emotion)
         self.dialogue_edit.setPlainText(shot.dialogue)
         self.hud_edit.setText(shot.hud_text)
+        self.intro_card_name_edit.setText(getattr(shot, "intro_card_name", ""))
+        self.intro_card_title_edit.setText(getattr(shot, "intro_card_title", ""))
         self.img_prompt_edit.setPlainText(shot.image_prompt)
         self.motion_prompt_edit.setPlainText(shot.motion_prompt)
 
@@ -1242,11 +1364,20 @@ class StoryboardPanel(QWidget):
         shot.duration_seconds = self.dur_spin.value()
         shot.transition = self.trans_combo.currentText()
         shot.characters = [c.strip() for c in self.shot_chars_edit.text().split(",") if c.strip()]
+        parsed_vars: dict[str, str] = {}
+        for part in self.char_variants_edit.text().split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() and v.strip():
+                    parsed_vars[k.strip()] = v.strip()
+        shot.character_variants = parsed_vars
         shot.location = self.shot_location_combo.currentText().strip()
         shot.speaker = self.speaker_edit.text().strip()
         shot.emotion = self.emotion_edit.text().strip()
         shot.dialogue = self.dialogue_edit.toPlainText().strip()
         shot.hud_text = self.hud_edit.text().strip()
+        shot.intro_card_name = self.intro_card_name_edit.text().strip()
+        shot.intro_card_title = self.intro_card_title_edit.text().strip()
         shot.image_prompt = self.img_prompt_edit.toPlainText().strip()
         shot.motion_prompt = self.motion_prompt_edit.toPlainText().strip()
 
@@ -1454,12 +1585,21 @@ class StoryboardPanel(QWidget):
     def _build_video_task_for_shot(self, shot: StoryboardShot, mark_queued: bool = True) -> VideoTask:
         preset = get_style_preset(self._project.style_preset)
         motion = (shot.motion_prompt or shot.image_prompt or shot.dialogue or "Smooth cinematic motion").strip()
+        override_engine = str(self.shot_engine_combo.currentData() or "").strip() if hasattr(self, "shot_engine_combo") else ""
+        chosen_engine = override_engine or self.config.engine
+        chosen_model = self.config.model
+        if chosen_engine == "comfyui_wan":
+            chosen_model = self.config.comfyui_wan_model
+        elif chosen_engine == "fal_kling":
+            chosen_model = self.config.fal_video_model
+        elif chosen_engine == "fal_wan":
+            chosen_model = "fal-ai/wan-i2v"
         task = VideoTask(
             mode=VideoMode.IMAGE_TO_VIDEO,
             prompt=motion,
             negative_prompt=preset.negative_prompt,
-            engine=self.config.engine,
-            model=self.config.model,
+            engine=chosen_engine,
+            model=chosen_model,
             aspect_ratio=self._project.aspect_ratio or self.config.default_aspect_ratio,
             duration_seconds=shot.duration_seconds or self.config.default_duration,
             resolution=self._project.resolution or self.config.default_resolution,
@@ -1482,9 +1622,10 @@ class StoryboardPanel(QWidget):
                 self, "Chưa có Keyframe", "Cảnh này chưa có ảnh Keyframe. Hãy vẽ hoặc chọn ảnh trước."
             )
             return
-        has_key = bool(get_effective_api_key(self.config))
-        task = self._build_video_task_for_shot(shot, mark_queued=has_key)
-        if has_key:
+        preview_task = self._build_video_task_for_shot(shot, mark_queued=False)
+        creds_ok, _ = validate_engine_credentials(self.config, preview_task.engine)
+        task = self._build_video_task_for_shot(shot, mark_queued=creds_ok)
+        if creds_ok:
             save_project(self._project)
             self._refresh_shot_table()
         self.enqueue_requested.emit([task], True)
@@ -1503,9 +1644,10 @@ class StoryboardPanel(QWidget):
                 "Chưa có cảnh nào có ảnh Keyframe. Hãy bấm '🎨 Vẽ TẤT CẢ Keyframe' trước.",
             )
             return
-        has_key = bool(get_effective_api_key(self.config))
-        tasks = [self._build_video_task_for_shot(s, mark_queued=has_key) for s in ready_shots]
-        if has_key:
+        sample_task = self._build_video_task_for_shot(ready_shots[0], mark_queued=False)
+        creds_ok, _ = validate_engine_credentials(self.config, sample_task.engine)
+        tasks = [self._build_video_task_for_shot(s, mark_queued=creds_ok) for s in ready_shots]
+        if creds_ok:
             save_project(self._project)
             self._refresh_shot_table()
         self.enqueue_requested.emit(tasks, True)
